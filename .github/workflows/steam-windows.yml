@@ -1,0 +1,88 @@
+﻿name: Steam Windows build
+
+# PPSSPP for Windows x64 with Steam ad hoc multiplayer (Spacewar, AppID 480).
+# Needs the Steamworks SDK in ext/steamworks_sdk, which may not be published and so isn't in this
+# repository. Run this only in a private copy that has it.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  # Quick to build, so it can be tested without waiting for the rest.
+  helper:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up the MSVC command line
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      with:
+        arch: x64
+
+    - name: Build the Steam helper (PPSSPPSteam.exe)
+      shell: cmd
+      run: cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /W3 /I ext\steamworks_sdk\public Windows\SteamHelper\SteamHelper.cpp /Fe:PPSSPPSteam.exe /Fo:SteamHelper.obj /link /SUBSYSTEM:CONSOLE ext\steamworks_sdk\redistributable_bin\win64\steam_api64.lib ws2_32.lib
+
+    - name: Upload
+      uses: actions/upload-artifact@v4
+      with:
+        name: PPSSPPSteam-helper
+        path: PPSSPPSteam.exe
+
+  build:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Check out submodules
+      shell: bash
+      run: |
+        git -c submodule."SDL/macOS".update=none \
+          -c submodule.pspautotests.update=none -c submodule.frametests.update=none \
+          submodule update --init --recursive --depth 1 --jobs 8
+
+    - name: Check for the Steamworks SDK
+      shell: bash
+      run: |
+        if [ ! -f ext/steamworks_sdk/public/steam/steam_api.h ] || [ ! -f ext/steamworks_sdk/redistributable_bin/win64/steam_api64.dll ]; then
+          echo "::error::ext/steamworks_sdk is missing (public/steam and redistributable_bin/win64 are needed)"
+          exit 1
+        fi
+
+    - name: Add MSBuild to PATH
+      uses: microsoft/setup-msbuild@v2
+
+    - name: Create git-version.cpp
+      shell: bash
+      run: |
+        echo "const char *PPSSPP_GIT_VERSION = \"steam-$(git rev-parse --short HEAD)\";" > git-version.cpp
+        echo "#define PPSSPP_GIT_VERSION_NO_UPDATE 1" >> git-version.cpp
+
+    - name: Set up the MSVC command line
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      with:
+        arch: x64
+
+    # First, since it's quick and the part most likely to break.
+    - name: Build the Steam helper (PPSSPPSteam.exe)
+      shell: cmd
+      run: cl /nologo /O2 /EHsc /std:c++17 /MT /W3 /I ext\steamworks_sdk\public Windows\SteamHelper\SteamHelper.cpp /Fe:PPSSPPSteam.exe /Fo:SteamHelper.obj /link /SUBSYSTEM:CONSOLE ext\steamworks_sdk\redistributable_bin\win64\steam_api64.lib ws2_32.lib
+
+    - name: Build
+      run: msbuild /m /p:TrackFileAccess=false /p:Configuration=Release /p:Platform=x64 Windows/PPSSPP.sln
+
+    - name: Package
+      shell: bash
+      run: |
+        mkdir -p out/PPSSPP-Steam
+        cp PPSSPPWindows64.exe out/PPSSPP-Steam/
+        cp PPSSPPSteam.exe out/PPSSPP-Steam/
+        cp ext/steamworks_sdk/redistributable_bin/win64/steam_api64.dll out/PPSSPP-Steam/
+        echo 480 > out/PPSSPP-Steam/steam_appid.txt
+        cp -r assets out/PPSSPP-Steam/assets
+
+    - name: Upload
+      uses: actions/upload-artifact@v4
+      with:
+        name: PPSSPP-Steam-Windows-x64
+        path: out/

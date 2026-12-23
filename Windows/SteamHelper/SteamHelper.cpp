@@ -1,0 +1,1051 @@
+// Copyright (c) 2012- PPSSPP Project.
+
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, version 2.0 or later versions.
+
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License 2.0 for more details.
+
+// A copy of the GPL 2.0 should have been included with the program.
+// If not, see http://www.gnu.org/licenses/
+
+// PPSSPPSteam.exe: the Steam side of ad hoc play over Steam, as Spacewar (AppID 480).
+//
+// It runs as a process of its own so that Steam treats it, not PPSSPP's window, as the game: Steam
+// Input takes over the controller of the game it's running, and the PPSSPP window keeps its own.
+// PPSSPP starts it (UI/SteamIntegration.cpp) and talks to it over stdin/stdout, a line per message:
+//
+//   in:  host | join <friendSteamId> <lobbyId or 0> | joinlobby <lobbyId> | invite <friendSteamId>
+//        leave | game <discId or -> <title>
+//   out: ready | fail | log <text> | msg <info|success|warning|error> <key> [<extra>]
+//        override <host|client|clear> | status <role> <members> <hostName>
+//        friends <count>, then that many: friend <steamId> <lobbyId> <name>\t<game title>
+//        online <count>, then that many: on <steamId> <name>
+//        peers <count>, then that many: peer <up> <ping> <discId or -> <name>\t<game title>
+//
+// It quits when stdin closes, which is also what happens when PPSSPP exits or crashes.
+//
+// The host connects the tunnel to its own built-in ad hoc server (27312) and aemu_postoffice relay
+// (27313). A client listens on 127.0.0.1 at those ports and carries each connection to the host over
+// a Steam P2P connection (virtual port = index into TUNNEL_PORTS), through Steam's relays.
+//
+// Each client also keeps a control connection to the host (CONTROL_VPORT) for as long as the session
+// lasts. It shows whether the two can reach each other before any game is running, measures the ping,
+// and tells each side which game the other has open.
+//
+// Steam doesn't connect an account to itself over P2P. To test on one machine, set PPSSPP_STEAM_TEST=1
+// for both sides: they connect over 127.0.0.1 (TEST_STEAM_PORT + virtual port), and the client listens
+// on its usual ports + TEST_PORT_OFFSET.
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "steam/steam_api.h"
+#include "steam/isteamnetworkingsockets.h"
+#include "steam/isteamnetworkingutils.h"
+
+namespace {
+
+const uint32_t SPACEWAR_APP_ID = 480;
+const uint16_t TUNNEL_PORTS[] = { 27312, 27313 };
+const int NUM_TUNNEL_PORTS = 2;
+const int CONTROL_VPORT = NUM_TUNNEL_PORTS;
+const int NUM_VPORTS = NUM_TUNNEL_PORTS + 1;
+const uint16_t TEST_STEAM_PORT = 27420;
+const uint16_t TEST_PORT_OFFSET = 1000;
+// Why a connection was closed, for the other side.
+const int END_NOT_ALLOWED = k_ESteamNetConnectionEnd_App_Min + 1;
+const int END_NO_GAME = k_ESteamNetConnectionEnd_App_Min + 2;
+const int END_SESSION_OVER = k_ESteamNetConnectionEnd_App_Min + 10;
+const size_t MAX_ONLINE_FRIENDS = 30;
+const int MAX_LOBBY_MEMBERS = 16;
+const size_t CHUNK = 16 * 1024;
+// Don't read more from a TCP socket while this much is still waiting to go to Steam.
+const size_t MAX_PENDING = 256 * 1024;
+
+enum Role {
+	ROLE_NONE = 0,
+	ROLE_STARTING = 1,
+	ROLE_HOST = 2,
+	ROLE_CLIENT = 3,
+};
+
+std::mutex g_inputMutex;
+std::deque<std::string> g_input;
+bool g_inputClosed = false;
+
+void Out(const std::string &line) {
+	std::string clean = line;
+	for (char &c : clean) {
+		if (c == '\n' || c == '\r')
+			c = ' ';
+	}
+	clean += '\n';
+	fwrite(clean.data(), 1, clean.size(), stdout);
+	fflush(stdout);
+}
+
+// Sends a message of several lines, if it's not the same as last time.
+void OutList(const std::string &text, std::string &last) {
+	if (text == last)
+		return;
+	last = text;
+	size_t start = 0;
+	while (start <= text.size()) {
+		size_t end = std::min(text.find('\n', start), text.size());
+		Out(text.substr(start, end - start));
+		start = end + 1;
+	}
+}
+
+void Log(const std::string &text) {
+	Out("log " + text);
+}
+
+// Names and titles come from other people, and go into tab and line separated messages.
+std::string Clean(std::string text, size_t maxLen = 96) {
+	for (char &c : text) {
+		if ((unsigned char)c < 32)
+			c = ' ';
+	}
+	if (text.size() > maxLen) {
+		text.resize(maxLen);
+		// Don't leave half a UTF-8 character at the end.
+		while (!text.empty() && ((unsigned char)text.back() & 0xC0) == 0x80)
+			text.pop_back();
+		if (!text.empty() && (unsigned char)text.back() >= 0xC0)
+			text.pop_back();
+	}
+	return text;
+}
+
+std::string CleanGameId(const std::string &id) {
+	std::string out;
+	for (char c : id) {
+		if ((isalnum((unsigned char)c) || c == '_') && out.size() < 16)
+			out += c;
+	}
+	return out.empty() ? "-" : out;
+}
+
+void SetNonBlocking(SOCKET s) {
+	u_long one = 1;
+	ioctlsocket(s, FIONBIO, &one);
+}
+
+void SetNoDelay(SOCKET s) {
+	BOOL one = TRUE;
+	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+}
+
+// One TCP connection carried over one Steam connection.
+struct Pipe {
+	SOCKET tcp = INVALID_SOCKET;
+	HSteamNetConnection conn = k_HSteamNetConnection_Invalid;
+	bool steamUp = false;
+	// The host's connection to its own server is still being made until this is set.
+	bool tcpUp = true;
+	ULONGLONG tcpDeadline = 0;
+	bool dead = false;
+	std::vector<char> toSteam;
+	std::vector<char> toTcp;
+	size_t toTcpOffset = 0;
+};
+
+// The other end of a control connection: the host for a client, each client for the host.
+struct Peer {
+	CSteamID id;
+	HSteamNetConnection conn = k_HSteamNetConnection_Invalid;
+	bool up = false;
+	int ping = -1;
+	std::string gameId = "-";
+	std::string gameTitle;
+};
+
+class Session {
+public:
+	Session();
+	~Session();
+
+	bool SteamQuit() const { return steamQuit_; }
+
+	void Command(const std::string &line);
+	void Pump();
+
+private:
+	STEAM_CALLBACK(Session, OnLobbyJoinRequested, GameLobbyJoinRequested_t);
+	STEAM_CALLBACK(Session, OnRichPresenceJoinRequested, GameRichPresenceJoinRequested_t);
+	STEAM_CALLBACK(Session, OnLobbyChatUpdate, LobbyChatUpdate_t);
+	STEAM_CALLBACK(Session, OnConnectionStatus, SteamNetConnectionStatusChangedCallback_t);
+	STEAM_CALLBACK(Session, OnSteamShutdown, SteamShutdown_t);
+
+	void OnLobbyCreated(LobbyCreated_t *result, bool ioFailure);
+	void OnLobbyEntered(LobbyEnter_t *result, bool ioFailure);
+	CCallResult<Session, LobbyCreated_t> lobbyCreatedCall_;
+	CCallResult<Session, LobbyEnter_t> lobbyEnterCall_;
+
+	void Host();
+	void JoinLobby(uint64_t lobbyId);
+	void JoinFriend(uint64_t friendId, uint64_t lobbyId);
+	void StartClient(CSteamID host);
+	void Leave(const char *whyKey);
+
+	bool StartHostListeners();
+	bool StartClientListeners();
+	void StopTunnels();
+	void AcceptLocal();
+	void PumpPipe(Pipe &pipe);
+	void PumpToTcp(Pipe &pipe);
+	void PumpPeers();
+	void ConnectControl();
+	HSteamListenSocket Listen(int vport);
+	HSteamNetConnection ConnectToHost(int vport);
+	void OnControlStatus(SteamNetConnectionStatusChangedCallback_t *info);
+	void HostUnreachable();
+	void SendGame(const Peer &peer);
+	void UpdatePresence();
+	void ClosePipe(Pipe &pipe, bool linger);
+	Pipe *FindPipe(HSteamNetConnection conn);
+	bool IsAllowedPeer(CSteamID id);
+	void SendFriends();
+	void SendOnline();
+	void SendPeers();
+	void SendStatus();
+
+	Role role_ = ROLE_NONE;
+	CSteamID lobby_;
+	CSteamID hostId_;
+	// If the lobby of an invite can't be joined, who sent it.
+	CSteamID inviter_;
+	HSteamListenSocket steamListen_[NUM_VPORTS];
+	SOCKET localListen_[NUM_TUNNEL_PORTS];
+	std::vector<std::unique_ptr<Pipe>> pipes_;
+	std::vector<Peer> peers_;
+	std::string gameId_ = "-";
+	std::string gameTitle_;
+	bool test_ = false;
+	bool steamQuit_ = false;
+	ULONGLONG nextControlConnect_ = 0;
+	ULONGLONG lastUnreachable_ = 0;
+	ULONGLONG lastNoGame_ = 0;
+	ULONGLONG lastPing_ = 0;
+	ULONGLONG lastFriends_ = 0;
+	std::string lastFriendsText_;
+	std::string lastOnlineText_;
+	std::string lastPeersText_;
+	std::string lastStatus_;
+};
+
+Session::Session() {
+	for (int i = 0; i < NUM_VPORTS; i++)
+		steamListen_[i] = k_HSteamListenSocket_Invalid;
+	for (int i = 0; i < NUM_TUNNEL_PORTS; i++)
+		localListen_[i] = INVALID_SOCKET;
+	test_ = GetEnvironmentVariableA("PPSSPP_STEAM_TEST", nullptr, 0) > 0;
+	// Called on other threads too, which is fine for Out().
+	SteamNetworkingUtils()->SetDebugOutputFunction(k_ESteamNetworkingSocketsDebugOutputType_Warning, [](ESteamNetworkingSocketsDebugOutputType, const char *text) {
+		Log(text);
+	});
+	UpdatePresence();
+	// Gets the relay network ready now, so the first connection doesn't wait for it.
+	SteamNetworkingUtils()->InitRelayNetworkAccess();
+}
+
+Session::~Session() {
+	StopTunnels();
+	if (lobby_.IsValid())
+		SteamMatchmaking()->LeaveLobby(lobby_);
+	SteamFriends()->ClearRichPresence();
+}
+
+void Session::Command(const std::string &line) {
+	unsigned long long a = 0, b = 0;
+	if (line == "host") {
+		Host();
+	} else if (sscanf(line.c_str(), "join %llu %llu", &a, &b) == 2) {
+		JoinFriend(a, b);
+	} else if (sscanf(line.c_str(), "joinlobby %llu", &a) == 1) {
+		JoinLobby(a);
+	} else if (sscanf(line.c_str(), "invite %llu", &a) == 1) {
+		// Steam's own invite dialog is part of the overlay, which needs a window.
+		if (lobby_.IsValid()) {
+			bool sent = SteamMatchmaking()->InviteUserToLobby(lobby_, CSteamID(a));
+			Out(std::string(sent ? "msg success SteamInviteSent " : "msg error SteamInviteFailed ") + Clean(SteamFriends()->GetFriendPersonaName(CSteamID(a))));
+		}
+	} else if (line.compare(0, 5, "game ") == 0) {
+		size_t sp = line.find(' ', 5);
+		gameId_ = CleanGameId(line.substr(5, sp == std::string::npos ? sp : sp - 5));
+		gameTitle_ = sp == std::string::npos ? "" : Clean(line.substr(sp + 1));
+		UpdatePresence();
+		for (const Peer &peer : peers_)
+			SendGame(peer);
+	} else if (line == "leave") {
+		Leave(nullptr);
+	}
+}
+
+void Session::Host() {
+	if (role_ != ROLE_NONE)
+		Leave(nullptr);
+	role_ = ROLE_STARTING;
+	SteamAPICall_t call = SteamMatchmaking()->CreateLobby(k_ELobbyTypeFriendsOnly, MAX_LOBBY_MEMBERS);
+	lobbyCreatedCall_.Set(call, this, &Session::OnLobbyCreated);
+}
+
+void Session::OnLobbyCreated(LobbyCreated_t *result, bool ioFailure) {
+	bool failed = ioFailure || result->m_eResult != k_EResultOK;
+	if (role_ != ROLE_STARTING) {
+		// Left again before the answer came.
+		if (!failed)
+			SteamMatchmaking()->LeaveLobby(CSteamID(result->m_ulSteamIDLobby));
+		return;
+	}
+	if (failed) {
+		role_ = ROLE_NONE;
+		Out("msg error SteamLobbyFailed");
+		return;
+	}
+	lobby_ = CSteamID(result->m_ulSteamIDLobby);
+	hostId_ = SteamUser()->GetSteamID();
+	SteamMatchmaking()->SetLobbyData(lobby_, "ppsspp_adhoc", "1");
+	SteamMatchmaking()->SetLobbyJoinable(lobby_, true);
+	if (!StartHostListeners()) {
+		Leave(nullptr);
+		Out("msg error SteamLobbyFailed");
+		return;
+	}
+	role_ = ROLE_HOST;
+	UpdatePresence();
+	Out("override host");
+	Out("msg success SteamHosting");
+	Log("hosting lobby " + std::to_string(lobby_.ConvertToUint64()));
+}
+
+void Session::JoinLobby(uint64_t lobbyId) {
+	if (role_ != ROLE_NONE)
+		Leave(nullptr);
+	role_ = ROLE_STARTING;
+	SteamAPICall_t call = SteamMatchmaking()->JoinLobby(CSteamID(lobbyId));
+	lobbyEnterCall_.Set(call, this, &Session::OnLobbyEntered);
+}
+
+void Session::OnLobbyEntered(LobbyEnter_t *result, bool ioFailure) {
+	bool failed = ioFailure || result->m_EChatRoomEnterResponse != k_EChatRoomEnterResponseSuccess;
+	if (role_ != ROLE_STARTING && role_ != ROLE_CLIENT) {
+		// Left again before the answer came.
+		if (!failed)
+			SteamMatchmaking()->LeaveLobby(CSteamID(result->m_ulSteamIDLobby));
+		return;
+	}
+	if (failed) {
+		if (role_ == ROLE_STARTING) {
+			role_ = ROLE_NONE;
+			if (inviter_.IsValid())
+				StartClient(inviter_);
+			else
+				Out("msg error SteamJoinFailed");
+		}
+		return;
+	}
+	lobby_ = CSteamID(result->m_ulSteamIDLobby);
+	CSteamID owner = SteamMatchmaking()->GetLobbyOwner(lobby_);
+	if (role_ == ROLE_CLIENT) {
+		// Already connected straight to the host.
+		return;
+	}
+	if (owner == SteamUser()->GetSteamID()) {
+		Leave("SteamJoinFailed");
+		return;
+	}
+	StartClient(owner);
+}
+
+void Session::JoinFriend(uint64_t friendId, uint64_t lobbyId) {
+	if (role_ != ROLE_NONE)
+		Leave(nullptr);
+	// The host accepts its Steam friends without a lobby, and Steam doesn't always say which lobby a
+	// friend is in, so connect straight to them. The lobby, when known, adds the player count.
+	StartClient(CSteamID(friendId));
+	if (role_ == ROLE_CLIENT && lobbyId != 0) {
+		SteamAPICall_t call = SteamMatchmaking()->JoinLobby(CSteamID(lobbyId));
+		lobbyEnterCall_.Set(call, this, &Session::OnLobbyEntered);
+	}
+}
+
+void Session::StartClient(CSteamID host) {
+	hostId_ = host;
+	if (!StartClientListeners()) {
+		Leave(nullptr);
+		Out("msg error SteamPortsBusy");
+		return;
+	}
+	role_ = ROLE_CLIENT;
+	UpdatePresence();
+	lastUnreachable_ = 0;
+	lastNoGame_ = 0;
+	Peer peer;
+	peer.id = hostId_;
+	peers_.push_back(peer);
+	ConnectControl();
+	Out("override client");
+	Out("msg info SteamConnecting " + Clean(SteamFriends()->GetFriendPersonaName(hostId_)));
+}
+
+void Session::Leave(const char *whyKey) {
+	StopTunnels();
+	if (lobby_.IsValid()) {
+		SteamMatchmaking()->LeaveLobby(lobby_);
+		lobby_ = CSteamID();
+	}
+	hostId_ = CSteamID();
+	inviter_ = CSteamID();
+	bool wasActive = role_ != ROLE_NONE;
+	role_ = ROLE_NONE;
+	UpdatePresence();
+	if (wasActive)
+		Out("override clear");
+	if (whyKey)
+		Out(std::string("msg warning ") + whyKey);
+}
+
+void Session::OnLobbyJoinRequested(GameLobbyJoinRequested_t *req) {
+	// Accepted an invite, or "Join game" on a friend, in Steam. The one who sent it may not be the
+	// host, so ask the lobby who is.
+	JoinLobby(req->m_steamIDLobby.ConvertToUint64());
+	inviter_ = req->m_steamIDFriend;
+}
+
+void Session::OnRichPresenceJoinRequested(GameRichPresenceJoinRequested_t *req) {
+	unsigned long long id = 0;
+	if (sscanf(req->m_rgchConnect, "+connect_lobby %llu", &id) == 1 && id != 0) {
+		JoinLobby(id);
+		inviter_ = req->m_steamIDFriend;
+	}
+}
+
+void Session::OnSteamShutdown(SteamShutdown_t *) {
+	steamQuit_ = true;
+}
+
+// What friends' PPSSPPs (and Steam) see about us.
+void Session::UpdatePresence() {
+	ISteamFriends *friends = SteamFriends();
+	char connect[64]{};
+	const char *role = "none";
+	const char *status = "PPSSPP";
+	if (role_ == ROLE_HOST) {
+		snprintf(connect, sizeof(connect), "+connect_lobby %llu", (unsigned long long)lobby_.ConvertToUint64());
+		role = "host";
+		status = "Hosting PSP ad hoc in PPSSPP";
+	} else if (role_ == ROLE_CLIENT) {
+		role = "client";
+		status = "Playing PSP ad hoc in PPSSPP";
+	}
+	friends->SetRichPresence("connect", connect);
+	friends->SetRichPresence("status", status);
+	friends->SetRichPresence("ppsspp_role", role);
+	friends->SetRichPresence("ppsspp_title", gameTitle_.c_str());
+}
+
+void Session::SendGame(const Peer &peer) {
+	if (!peer.up)
+		return;
+	std::string msg = "game " + gameId_ + " " + gameTitle_;
+	SteamNetworkingSockets()->SendMessageToConnection(peer.conn, msg.data(), (uint32)msg.size(), k_nSteamNetworkingSend_ReliableNoNagle, nullptr);
+}
+
+HSteamListenSocket Session::Listen(int vport) {
+	if (!test_)
+		return SteamNetworkingSockets()->CreateListenSocketP2P(vport, 0, nullptr);
+	SteamNetworkingIPAddr addr;
+	addr.SetIPv4(0x7F000001, (uint16)(TEST_STEAM_PORT + vport));
+	return SteamNetworkingSockets()->CreateListenSocketIP(addr, 0, nullptr);
+}
+
+HSteamNetConnection Session::ConnectToHost(int vport) {
+	if (test_) {
+		SteamNetworkingIPAddr addr;
+		addr.SetIPv4(0x7F000001, (uint16)(TEST_STEAM_PORT + vport));
+		return SteamNetworkingSockets()->ConnectByIPAddress(addr, 0, nullptr);
+	}
+	SteamNetworkingIdentity identity;
+	identity.SetSteamID(hostId_);
+	return SteamNetworkingSockets()->ConnectP2P(identity, vport, 0, nullptr);
+}
+
+void Session::ConnectControl() {
+	peers_[0].conn = ConnectToHost(CONTROL_VPORT);
+	nextControlConnect_ = GetTickCount64() + 3000;
+	if (peers_[0].conn == k_HSteamNetConnection_Invalid)
+		HostUnreachable();
+}
+
+// Says so now and then, while it keeps trying.
+void Session::HostUnreachable() {
+	ULONGLONG now = GetTickCount64();
+	if (lastUnreachable_ == 0 || now - lastUnreachable_ > 30000) {
+		lastUnreachable_ = now;
+		Out("msg warning SteamHostUnreachable " + Clean(SteamFriends()->GetFriendPersonaName(hostId_)));
+	}
+}
+
+void Session::OnControlStatus(SteamNetConnectionStatusChangedCallback_t *info) {
+	ISteamNetworkingSockets *net = SteamNetworkingSockets();
+	auto peer = std::find_if(peers_.begin(), peers_.end(), [&](const Peer &p) { return p.conn == info->m_hConn; });
+	std::string name = Clean(SteamFriends()->GetFriendPersonaName(info->m_info.m_identityRemote.GetSteamID()));
+
+	switch (info->m_info.m_eState) {
+	case k_ESteamNetworkingConnectionState_Connected:
+		peer->up = true;
+		SendGame(*peer);
+		Out((role_ == ROLE_HOST ? "msg success SteamPlayerJoined " : "msg success SteamConnected ") + name);
+		break;
+	case k_ESteamNetworkingConnectionState_ClosedByPeer:
+	case k_ESteamNetworkingConnectionState_ProblemDetectedLocally: {
+		int reason = info->m_info.m_eEndReason;
+		bool wasUp = peer->up;
+		Log("control connection closed (" + std::to_string(reason) + "): " + info->m_info.m_szEndDebug);
+		net->CloseConnection(info->m_hConn, 0, nullptr, false);
+		if (role_ == ROLE_HOST) {
+			peers_.erase(peer);
+			if (wasUp)
+				Out("msg info SteamPlayerLeft " + name);
+			break;
+		}
+		if (reason == END_SESSION_OVER) {
+			Leave("SteamHostLeft");
+			break;
+		}
+		if (reason == END_NOT_ALLOWED) {
+			Leave("SteamNotAllowed");
+			break;
+		}
+		CSteamID id = peer->id;
+		*peer = Peer();
+		peer->id = id;
+		nextControlConnect_ = GetTickCount64() + 3000;
+		HostUnreachable();
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+void Session::PumpPeers() {
+	ISteamNetworkingSockets *net = SteamNetworkingSockets();
+	ULONGLONG now = GetTickCount64();
+	if (role_ == ROLE_CLIENT && peers_[0].conn == k_HSteamNetConnection_Invalid && now >= nextControlConnect_)
+		ConnectControl();
+
+	bool measure = now - lastPing_ > 2000;
+	if (measure)
+		lastPing_ = now;
+	for (Peer &peer : peers_) {
+		if (!peer.up)
+			continue;
+		SteamNetworkingMessage_t *msgs[8];
+		int count = net->ReceiveMessagesOnConnection(peer.conn, msgs, 8);
+		for (int i = 0; i < count; i++) {
+			std::string text((const char *)msgs[i]->m_pData, std::min<size_t>(msgs[i]->m_cbSize, 256));
+			msgs[i]->Release();
+			if (text.compare(0, 5, "game ") != 0)
+				continue;
+			size_t sp = text.find(' ', 5);
+			peer.gameId = CleanGameId(text.substr(5, sp == std::string::npos ? sp : sp - 5));
+			peer.gameTitle = sp == std::string::npos ? "" : Clean(text.substr(sp + 1));
+		}
+		SteamNetConnectionRealTimeStatus_t rt;
+		if (measure && net->GetConnectionRealTimeStatus(peer.conn, &rt, 0, nullptr) == k_EResultOK)
+			peer.ping = rt.m_nPing;
+	}
+	SendPeers();
+}
+
+void Session::OnLobbyChatUpdate(LobbyChatUpdate_t *update) {
+	if (role_ != ROLE_CLIENT || update->m_ulSteamIDLobby != lobby_.ConvertToUint64())
+		return;
+	const uint32 gone = k_EChatMemberStateChangeLeft | k_EChatMemberStateChangeDisconnected | k_EChatMemberStateChangeKicked | k_EChatMemberStateChangeBanned;
+	if (CSteamID(update->m_ulSteamIDUserChanged) == hostId_ && (update->m_rgfChatMemberStateChange & gone))
+		Leave("SteamHostLeft");
+}
+
+bool Session::IsAllowedPeer(CSteamID id) {
+	if (id == SteamUser()->GetSteamID() || SteamFriends()->GetFriendRelationship(id) == k_EFriendRelationshipFriend)
+		return true;
+	if (lobby_.IsValid()) {
+		int count = SteamMatchmaking()->GetNumLobbyMembers(lobby_);
+		for (int i = 0; i < count; i++) {
+			if (SteamMatchmaking()->GetLobbyMemberByIndex(lobby_, i) == id)
+				return true;
+		}
+	}
+	return false;
+}
+
+void Session::OnConnectionStatus(SteamNetConnectionStatusChangedCallback_t *info) {
+	ISteamNetworkingSockets *net = SteamNetworkingSockets();
+	HSteamNetConnection conn = info->m_hConn;
+	Pipe *pipe = FindPipe(conn);
+	for (const Peer &peer : peers_) {
+		if (peer.conn == conn) {
+			OnControlStatus(info);
+			return;
+		}
+	}
+
+	switch (info->m_info.m_eState) {
+	case k_ESteamNetworkingConnectionState_Connecting: {
+		// Only the host gets incoming connections, on one of its listen sockets.
+		int vport = -1;
+		for (int i = 0; i < NUM_VPORTS; i++) {
+			if (info->m_info.m_hListenSocket != k_HSteamListenSocket_Invalid && info->m_info.m_hListenSocket == steamListen_[i])
+				vport = i;
+		}
+		if (vport < 0 || pipe)
+			break;
+		CSteamID remote = info->m_info.m_identityRemote.GetSteamID();
+		if (role_ != ROLE_HOST || !IsAllowedPeer(remote)) {
+			net->CloseConnection(conn, END_NOT_ALLOWED, "Not allowed", false);
+			break;
+		}
+		if (vport == CONTROL_VPORT) {
+			if (net->AcceptConnection(conn) != k_EResultOK) {
+				net->CloseConnection(conn, 0, nullptr, false);
+				break;
+			}
+			// One that reconnects replaces its old connection.
+			for (size_t i = 0; i < peers_.size(); i++) {
+				if (peers_[i].id == remote) {
+					net->CloseConnection(peers_[i].conn, 0, nullptr, false);
+					peers_.erase(peers_.begin() + i);
+					break;
+				}
+			}
+			Peer peer;
+			peer.id = remote;
+			peer.conn = conn;
+			peers_.push_back(peer);
+			break;
+		}
+		// Connect to our own built-in server or relay. They run while the host has a game going. The
+		// Steam side is accepted once that's done (PumpPipe): Windows takes two seconds to refuse a
+		// connection to a closed port, which mustn't hold up the other players.
+		SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (s == INVALID_SOCKET) {
+			net->CloseConnection(conn, 0, nullptr, false);
+			break;
+		}
+		SetNonBlocking(s);
+		SetNoDelay(s);
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_port = htons(TUNNEL_PORTS[vport]);
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		connect(s, (sockaddr *)&addr, sizeof(addr));
+		auto p = std::make_unique<Pipe>();
+		p->tcp = s;
+		p->conn = conn;
+		p->tcpUp = false;
+		p->tcpDeadline = GetTickCount64() + 1500;
+		pipes_.push_back(std::move(p));
+		break;
+	}
+	case k_ESteamNetworkingConnectionState_Connected:
+		if (pipe)
+			pipe->steamUp = true;
+		break;
+	case k_ESteamNetworkingConnectionState_ClosedByPeer:
+	case k_ESteamNetworkingConnectionState_ProblemDetectedLocally:
+		Log(std::string("tunnel closed: ") + info->m_info.m_szEndDebug);
+		if (role_ == ROLE_CLIENT && info->m_info.m_eEndReason == END_NO_GAME) {
+			ULONGLONG now = GetTickCount64();
+			if (lastNoGame_ == 0 || now - lastNoGame_ > 15000) {
+				lastNoGame_ = now;
+				Out("msg warning SteamHostNoGame " + Clean(SteamFriends()->GetFriendPersonaName(hostId_)));
+			}
+		}
+		if (pipe) {
+			// What arrived before it closed still counts.
+			if (pipe->steamUp && !pipe->dead)
+				PumpToTcp(*pipe);
+			ClosePipe(*pipe, false);
+		} else
+			net->CloseConnection(conn, 0, nullptr, false);
+		break;
+	default:
+		break;
+	}
+}
+
+bool Session::StartHostListeners() {
+	for (int i = 0; i < NUM_VPORTS; i++) {
+		steamListen_[i] = Listen(i);
+		if (steamListen_[i] == k_HSteamListenSocket_Invalid)
+			return false;
+	}
+	return true;
+}
+
+bool Session::StartClientListeners() {
+	for (int i = 0; i < NUM_TUNNEL_PORTS; i++) {
+		SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (s == INVALID_SOCKET)
+			return false;
+		BOOL exclusive = TRUE;
+		setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&exclusive, sizeof(exclusive));
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_port = htons((uint16_t)(TUNNEL_PORTS[i] + (test_ ? TEST_PORT_OFFSET : 0)));
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		if (bind(s, (sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, 16) != 0) {
+			closesocket(s);
+			return false;
+		}
+		SetNonBlocking(s);
+		localListen_[i] = s;
+	}
+	return true;
+}
+
+void Session::StopTunnels() {
+	for (auto &pipe : pipes_)
+		ClosePipe(*pipe, false);
+	pipes_.clear();
+	for (Peer &peer : peers_) {
+		if (peer.conn != k_HSteamNetConnection_Invalid)
+			SteamNetworkingSockets()->CloseConnection(peer.conn, END_SESSION_OVER, "Session over", false);
+	}
+	peers_.clear();
+	for (int i = 0; i < NUM_VPORTS; i++) {
+		if (steamListen_[i] != k_HSteamListenSocket_Invalid) {
+			SteamNetworkingSockets()->CloseListenSocket(steamListen_[i]);
+			steamListen_[i] = k_HSteamListenSocket_Invalid;
+		}
+	}
+	for (int i = 0; i < NUM_TUNNEL_PORTS; i++) {
+		if (localListen_[i] != INVALID_SOCKET) {
+			closesocket(localListen_[i]);
+			localListen_[i] = INVALID_SOCKET;
+		}
+	}
+}
+
+Pipe *Session::FindPipe(HSteamNetConnection conn) {
+	for (auto &pipe : pipes_) {
+		if (pipe->conn == conn)
+			return pipe.get();
+	}
+	return nullptr;
+}
+
+void Session::ClosePipe(Pipe &pipe, bool linger) {
+	if (pipe.conn != k_HSteamNetConnection_Invalid) {
+		SteamNetworkingSockets()->CloseConnection(pipe.conn, 0, nullptr, linger);
+		pipe.conn = k_HSteamNetConnection_Invalid;
+	}
+	if (pipe.tcp != INVALID_SOCKET) {
+		closesocket(pipe.tcp);
+		pipe.tcp = INVALID_SOCKET;
+	}
+	pipe.dead = true;
+}
+
+void Session::AcceptLocal() {
+	for (int i = 0; i < NUM_TUNNEL_PORTS; i++) {
+		if (localListen_[i] == INVALID_SOCKET)
+			continue;
+		while (true) {
+			SOCKET s = accept(localListen_[i], nullptr, nullptr);
+			if (s == INVALID_SOCKET)
+				break;
+			SetNonBlocking(s);
+			SetNoDelay(s);
+			HSteamNetConnection conn = ConnectToHost(i);
+			if (conn == k_HSteamNetConnection_Invalid) {
+				closesocket(s);
+				continue;
+			}
+			auto p = std::make_unique<Pipe>();
+			p->tcp = s;
+			p->conn = conn;
+			pipes_.push_back(std::move(p));
+		}
+	}
+}
+
+void Session::PumpPipe(Pipe &pipe) {
+	ISteamNetworkingSockets *net = SteamNetworkingSockets();
+	static char buf[CHUNK];
+
+	if (!pipe.tcpUp) {
+		fd_set writeSet, errorSet;
+		FD_ZERO(&writeSet);
+		FD_ZERO(&errorSet);
+		FD_SET(pipe.tcp, &writeSet);
+		FD_SET(pipe.tcp, &errorSet);
+		timeval now{ 0, 0 };
+		int ready = select(0, nullptr, &writeSet, &errorSet, &now);
+		if (ready > 0 && FD_ISSET(pipe.tcp, &writeSet)) {
+			pipe.tcpUp = true;
+			if (net->AcceptConnection(pipe.conn) != k_EResultOK)
+				ClosePipe(pipe, false);
+		} else if (ready != 0 || GetTickCount64() > pipe.tcpDeadline) {
+			Log("the local server isn't up (no game running here?)");
+			net->CloseConnection(pipe.conn, END_NO_GAME, "Host has no game running", false);
+			pipe.conn = k_HSteamNetConnection_Invalid;
+			ClosePipe(pipe, false);
+		}
+		return;
+	}
+
+	// TCP -> Steam. Data that arrives before the Steam side is up waits in toSteam.
+	while (pipe.toSteam.size() < MAX_PENDING) {
+		int got = recv(pipe.tcp, buf, (int)sizeof(buf), 0);
+		if (got > 0) {
+			pipe.toSteam.insert(pipe.toSteam.end(), buf, buf + got);
+			continue;
+		}
+		if (got == 0 || WSAGetLastError() != WSAEWOULDBLOCK) {
+			// The local side closed: send what's left and let Steam close after it.
+			if (pipe.steamUp && !pipe.toSteam.empty())
+				net->SendMessageToConnection(pipe.conn, pipe.toSteam.data(), (uint32)pipe.toSteam.size(), k_nSteamNetworkingSend_ReliableNoNagle, nullptr);
+			ClosePipe(pipe, true);
+			return;
+		}
+		break;
+	}
+	if (pipe.steamUp) {
+		size_t sent = 0;
+		while (sent < pipe.toSteam.size()) {
+			size_t len = std::min(CHUNK, pipe.toSteam.size() - sent);
+			EResult r = net->SendMessageToConnection(pipe.conn, pipe.toSteam.data() + sent, (uint32)len, k_nSteamNetworkingSend_ReliableNoNagle, nullptr);
+			if (r == k_EResultOK) {
+				sent += len;
+			} else if (r == k_EResultLimitExceeded) {
+				break;  // Steam's buffer is full, try again later.
+			} else {
+				ClosePipe(pipe, false);
+				return;
+			}
+		}
+		pipe.toSteam.erase(pipe.toSteam.begin(), pipe.toSteam.begin() + sent);
+	}
+
+	PumpToTcp(pipe);
+}
+
+// Steam -> TCP. New messages are only taken once the last ones have gone out.
+void Session::PumpToTcp(Pipe &pipe) {
+	ISteamNetworkingSockets *net = SteamNetworkingSockets();
+	while (true) {
+		while (pipe.toTcpOffset < pipe.toTcp.size()) {
+			int n = send(pipe.tcp, pipe.toTcp.data() + pipe.toTcpOffset, (int)(pipe.toTcp.size() - pipe.toTcpOffset), 0);
+			if (n > 0) {
+				pipe.toTcpOffset += n;
+			} else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+				return;
+			} else {
+				ClosePipe(pipe, false);
+				return;
+			}
+		}
+		pipe.toTcp.clear();
+		pipe.toTcpOffset = 0;
+
+		SteamNetworkingMessage_t *msgs[32];
+		int count = net->ReceiveMessagesOnConnection(pipe.conn, msgs, 32);
+		if (count <= 0)
+			return;
+		for (int i = 0; i < count; i++) {
+			const char *data = (const char *)msgs[i]->m_pData;
+			pipe.toTcp.insert(pipe.toTcp.end(), data, data + msgs[i]->m_cbSize);
+			msgs[i]->Release();
+		}
+	}
+}
+
+// Friends who are hosting. Those whose PPSSPP doesn't say what it's doing are listed too.
+void Session::SendFriends() {
+	std::string all;
+	int listed = 0;
+	int count = SteamFriends()->GetFriendCount(k_EFriendFlagImmediate);
+	for (int i = 0; i < count; i++) {
+		CSteamID id = SteamFriends()->GetFriendByIndex(i, k_EFriendFlagImmediate);
+		FriendGameInfo_t game;
+		if (!SteamFriends()->GetFriendGamePlayed(id, &game) || game.m_gameID.AppID() != SPACEWAR_APP_ID)
+			continue;
+		std::string role = SteamFriends()->GetFriendRichPresence(id, "ppsspp_role");
+		if (role.empty())
+			SteamFriends()->RequestFriendRichPresence(id);
+		else if (role != "host")
+			continue;
+		unsigned long long lobby = game.m_steamIDLobby.IsValid() ? game.m_steamIDLobby.ConvertToUint64() : 0;
+		all += "\nfriend " + std::to_string(id.ConvertToUint64()) + " " + std::to_string(lobby) + " " + Clean(SteamFriends()->GetFriendPersonaName(id)) + "\t" + Clean(SteamFriends()->GetFriendRichPresence(id, "ppsspp_title"));
+		listed++;
+	}
+	OutList("friends " + std::to_string(listed) + all, lastFriendsText_);
+}
+
+// Friends the host can invite, those with PPSSPP open first.
+void Session::SendOnline() {
+	std::vector<std::string> playing, others;
+	int count = role_ == ROLE_HOST ? SteamFriends()->GetFriendCount(k_EFriendFlagImmediate) : 0;
+	for (int i = 0; i < count; i++) {
+		CSteamID id = SteamFriends()->GetFriendByIndex(i, k_EFriendFlagImmediate);
+		if (SteamFriends()->GetFriendPersonaState(id) == k_EPersonaStateOffline)
+			continue;
+		FriendGameInfo_t game;
+		bool here = SteamFriends()->GetFriendGamePlayed(id, &game) && game.m_gameID.AppID() == SPACEWAR_APP_ID;
+		(here ? playing : others).push_back("\non " + std::to_string(id.ConvertToUint64()) + " " + Clean(SteamFriends()->GetFriendPersonaName(id)));
+	}
+	playing.insert(playing.end(), others.begin(), others.end());
+	if (playing.size() > MAX_ONLINE_FRIENDS)
+		playing.resize(MAX_ONLINE_FRIENDS);
+	std::string all = "online " + std::to_string(playing.size());
+	for (const auto &l : playing)
+		all += l;
+	OutList(all, lastOnlineText_);
+}
+
+void Session::SendPeers() {
+	std::string all = "peers " + std::to_string(peers_.size());
+	for (const Peer &p : peers_)
+		all += "\npeer " + std::to_string((int)p.up) + " " + std::to_string(p.ping) + " " + p.gameId + " " + Clean(SteamFriends()->GetFriendPersonaName(p.id)) + "\t" + p.gameTitle;
+	OutList(all, lastPeersText_);
+}
+
+void Session::SendStatus() {
+	int members = 1;
+	for (const Peer &p : peers_)
+		members += p.up ? 1 : 0;
+	std::string hostName = hostId_.IsValid() ? Clean(SteamFriends()->GetFriendPersonaName(hostId_)) : "";
+	OutList("status " + std::to_string((int)role_) + " " + std::to_string(members) + " " + hostName, lastStatus_);
+}
+
+void Session::Pump() {
+	SteamAPI_RunCallbacks();
+	AcceptLocal();
+	for (auto &pipe : pipes_) {
+		if (!pipe->dead)
+			PumpPipe(*pipe);
+	}
+	PumpPeers();
+	pipes_.erase(std::remove_if(pipes_.begin(), pipes_.end(), [](const std::unique_ptr<Pipe> &p) { return p->dead; }), pipes_.end());
+
+	ULONGLONG now = GetTickCount64();
+	if (now - lastFriends_ > 3000) {
+		lastFriends_ = now;
+		SendFriends();
+		SendOnline();
+	}
+	SendStatus();
+
+	// Waits up to a millisecond for local data, which is also the pace for Steam's side.
+	fd_set readSet;
+	FD_ZERO(&readSet);
+	int added = 0;
+	for (int i = 0; i < NUM_TUNNEL_PORTS; i++) {
+		if (localListen_[i] != INVALID_SOCKET && added < FD_SETSIZE) {
+			FD_SET(localListen_[i], &readSet);
+			added++;
+		}
+	}
+	for (auto &pipe : pipes_) {
+		if (pipe->tcp != INVALID_SOCKET && added < FD_SETSIZE) {
+			FD_SET(pipe->tcp, &readSet);
+			added++;
+		}
+	}
+	if (added > 0) {
+		timeval tv{ 0, 1000 };
+		select(0, &readSet, nullptr, nullptr, &tv);
+	} else {
+		Sleep(role_ == ROLE_NONE ? 10 : 1);
+	}
+}
+
+void ReadInput() {
+	HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+	std::string pending;
+	char buf[512];
+	DWORD got = 0;
+	while (ReadFile(in, buf, sizeof(buf), &got, nullptr) && got > 0) {
+		pending.append(buf, got);
+		size_t nl;
+		while ((nl = pending.find('\n')) != std::string::npos) {
+			std::string line = pending.substr(0, nl);
+			if (!line.empty() && line.back() == '\r')
+				line.pop_back();
+			pending.erase(0, nl + 1);
+			std::lock_guard<std::mutex> guard(g_inputMutex);
+			g_input.push_back(line);
+		}
+	}
+	std::lock_guard<std::mutex> guard(g_inputMutex);
+	g_inputClosed = true;
+}
+
+}  // namespace
+
+int main() {
+	// Runs as Spacewar, Valve's test app that every Steam account can use.
+	SetEnvironmentVariableA("SteamAppId", "480");
+	SetEnvironmentVariableA("SteamGameId", "480");
+
+	WSADATA wsa;
+	WSAStartup(MAKEWORD(2, 2), &wsa);
+
+	if (!SteamAPI_Init()) {
+		Out("fail");
+		return 1;
+	}
+	Log(std::string("initialized as app ") + std::to_string(SteamUtils()->GetAppID()) + ", user " + SteamFriends()->GetPersonaName());
+	Out("ready");
+
+	std::thread reader(ReadInput);
+	reader.detach();
+
+	{
+		Session session;
+		while (true) {
+			std::deque<std::string> commands;
+			bool closed;
+			{
+				std::lock_guard<std::mutex> guard(g_inputMutex);
+				commands.swap(g_input);
+				closed = g_inputClosed;
+			}
+			for (auto &c : commands)
+				session.Command(c);
+			if (closed || session.SteamQuit())
+				break;
+			session.Pump();
+		}
+	}
+	// Lets the "session over" messages get out.
+	for (int i = 0; i < 20; i++) {
+		SteamAPI_RunCallbacks();
+		Sleep(10);
+	}
+	SteamAPI_Shutdown();
+	return 0;
+}
