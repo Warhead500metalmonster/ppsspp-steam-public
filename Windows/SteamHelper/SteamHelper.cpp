@@ -146,11 +146,6 @@ std::string CleanGameId(const std::string &id) {
 	return out.empty() ? "-" : out;
 }
 
-void SetNonBlocking(SOCKET s) {
-	u_long one = 1;
-	ioctlsocket(s, FIONBIO, &one);
-}
-
 void SetNoDelay(SOCKET s) {
 	BOOL one = TRUE;
 	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
@@ -216,6 +211,8 @@ private:
 	void PumpToTcp(Pipe &pipe);
 	void PumpPeers();
 	void ConnectControl();
+	// Makes it non-blocking, and has it end the wait in Pump().
+	void WatchSocket(SOCKET s) { WSAEventSelect(s, socketEvent_, FD_READ | FD_WRITE | FD_ACCEPT | FD_CONNECT | FD_CLOSE); }
 	HSteamListenSocket Listen(int vport);
 	HSteamNetConnection ConnectToHost(int vport);
 	void OnControlStatus(SteamNetConnectionStatusChangedCallback_t *info);
@@ -242,6 +239,8 @@ private:
 	std::string gameId_ = "-";
 	std::string gameTitle_;
 	bool test_ = false;
+	HANDLE socketEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	HANDLE timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 	bool steamQuit_ = false;
 	ULONGLONG nextControlConnect_ = 0;
 	ULONGLONG lastUnreachable_ = 0;
@@ -274,6 +273,9 @@ Session::~Session() {
 	if (lobby_.IsValid())
 		SteamMatchmaking()->LeaveLobby(lobby_);
 	SteamFriends()->ClearRichPresence();
+	CloseHandle(socketEvent_);
+	if (timer_)
+		CloseHandle(timer_);
 }
 
 void Session::Command(const std::string &line) {
@@ -654,7 +656,7 @@ void Session::OnConnectionStatus(SteamNetConnectionStatusChangedCallback_t *info
 			net->CloseConnection(conn, 0, nullptr, false);
 			break;
 		}
-		SetNonBlocking(s);
+		WatchSocket(s);
 		SetNoDelay(s);
 		sockaddr_in addr{};
 		addr.sin_family = AF_INET;
@@ -720,7 +722,7 @@ bool Session::StartClientListeners() {
 			closesocket(s);
 			return false;
 		}
-		SetNonBlocking(s);
+		WatchSocket(s);
 		localListen_[i] = s;
 	}
 	return true;
@@ -777,7 +779,7 @@ void Session::AcceptLocal() {
 			SOCKET s = accept(localListen_[i], nullptr, nullptr);
 			if (s == INVALID_SOCKET)
 				break;
-			SetNonBlocking(s);
+			WatchSocket(s);
 			SetNoDelay(s);
 			HSteamNetConnection conn = ConnectToHost(i);
 			if (conn == k_HSteamNetConnection_Invalid) {
@@ -959,27 +961,15 @@ void Session::Pump() {
 	}
 	SendStatus();
 
-	// Waits up to a millisecond for local data, which is also the pace for Steam's side.
-	fd_set readSet;
-	FD_ZERO(&readSet);
-	int added = 0;
-	for (int i = 0; i < NUM_TUNNEL_PORTS; i++) {
-		if (localListen_[i] != INVALID_SOCKET && added < FD_SETSIZE) {
-			FD_SET(localListen_[i], &readSet);
-			added++;
-		}
-	}
-	for (auto &pipe : pipes_) {
-		if (pipe->tcp != INVALID_SOCKET && added < FD_SETSIZE) {
-			FD_SET(pipe->tcp, &readSet);
-			added++;
-		}
-	}
-	if (added > 0) {
-		timeval tv{ 0, 1000 };
-		select(0, &readSet, nullptr, nullptr, &tv);
+	// Local data ends the wait at once. Steam has nothing to wait on, so while a game is connected its
+	// side is looked at every half millisecond, which takes a high resolution timer.
+	LARGE_INTEGER due;
+	due.QuadPart = pipes_.empty() ? (role_ == ROLE_NONE ? -100000 : -20000) : -5000;  // In 100 ns.
+	if (timer_ && SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+		HANDLE handles[] = { socketEvent_, timer_ };
+		WaitForMultipleObjects(2, handles, FALSE, 100);
 	} else {
-		Sleep(role_ == ROLE_NONE ? 10 : 1);
+		WaitForSingleObject(socketEvent_, pipes_.empty() ? 10 : 1);
 	}
 }
 

@@ -44,6 +44,7 @@
 #include "UI/GameInfoCache.h"
 #include "Common/System/OSD.h"
 #include "UI/GameSettingsScreen.h"
+#include "UI/SteamScreen.h"
 #include "UI/IAPScreen.h"
 #include "UI/RemoteISOScreen.h"
 #include "UI/DisplayLayoutScreen.h"
@@ -405,6 +406,9 @@ void MainScreen::CreateMainButtons(UI::LinearLayout *parent, bool portrait) {
 		if (System_GetPropertyBool(SYSPROP_HAS_FILE_BROWSER)) {
 			parent->Add(new Choice(ImageID("I_FOLDER_OPEN"), new LinearLayoutParams()))->OnClick.Handle(this, &MainScreen::OnLoadFile);
 		}
+		if (SteamIntegration::Available()) {
+			parent->Add(new Choice(ImageID("I_WIFI"), new LinearLayoutParams()))->OnClick.Handle(this, &MainScreen::OnSteam);
+		}
 		parent->Add(new Choice(ImageID("I_GEAR"), new LinearLayoutParams()))->OnClick.Handle(this, &MainScreen::OnGameSettings);
 		parent->Add(new Choice(ImageID("I_INFO"), new LinearLayoutParams()))->OnClick.Handle(this, &MainScreen::OnCredits);
 		if (showGold) {
@@ -427,6 +431,9 @@ void MainScreen::CreateMainButtons(UI::LinearLayout *parent, bool portrait) {
 
 		if (System_GetPropertyBool(SYSPROP_HAS_FILE_BROWSER)) {
 			mainButtons->Add(new Choice(mm->T("Load", "Load...")))->OnClick.Handle(this, &MainScreen::OnLoadFile);
+		}
+		if (SteamIntegration::Available()) {
+			mainButtons->Add(new Choice(T(I18NCat::NETWORKING, "Steam multiplayer")))->OnClick.Handle(this, &MainScreen::OnSteam);
 		}
 		mainButtons->Add(new Choice(mm->T("Game Settings", "Settings")))->OnClick.Handle(this, &MainScreen::OnGameSettings);
 		mainButtons->Add(new Choice(mm->T("About PPSSPP")))->OnClick.Handle(this, &MainScreen::OnCredits);
@@ -937,6 +944,10 @@ void MainScreen::OnGameSelectedInstant(UI::EventParams &e) {
 void MainScreen::OnGameSettings(UI::EventParams &e) {
 	// Not passing a game ID, changing the global settings.
 	screenManager()->push(new GameSettingsScreen(Path()));
+}
+
+void MainScreen::OnSteam(UI::EventParams &e) {
+	screenManager()->push(new SteamScreen());
 }
 
 void MainScreen::OnCredits(UI::EventParams &e) {

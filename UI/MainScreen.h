@@ -79,6 +79,7 @@ protected:
 	// Event handlers
 	void OnLoadFile(UI::EventParams &e);
 	void OnGameSettings(UI::EventParams &e);
+	void OnSteam(UI::EventParams &e);
 	void OnCredits(UI::EventParams &e);
 	void OnPPSSPPOrg(UI::EventParams &e);
 	void OnForums(UI::EventParams &e);
