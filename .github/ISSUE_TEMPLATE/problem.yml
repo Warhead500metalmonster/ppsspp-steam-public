@@ -1,0 +1,29 @@
+name: Problem / Sorun
+description: Something about Steam multiplayer doesn't work / Steam ile oynarken bir şey çalışmıyor
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version / Sürüm
+      description: Under the logo in the main menu / Ana menüde logonun altında
+      placeholder: steam-16-17826d5
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game and region / Oyun ve bölge
+      placeholder: Ridge Racer 2 (ULES00502)
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? / Ne oldu?
+      description: What you did, what you expected, and any message on the screen / Ne yaptın, ne bekliyordun, ekranda ne yazdı
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: steam_log.txt
+      description: From memstick/PSP/SYSTEM. It has Steam names in it, remove them if you like / İçinde Steam adları var, istersen sil
+      render: text

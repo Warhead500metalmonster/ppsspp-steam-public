@@ -1,0 +1,23 @@
+name: Game report / Oyun sonucu
+description: Tell how a game went over Steam / Bir oyun Steam üzerinden nasıl çalıştı
+body:
+  - type: input
+    id: game
+    attributes:
+      label: Game and region / Oyun ve bölge
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result / Sonuç
+      options:
+        - Works / Çalışıyor
+        - Works with problems / Sorunlu çalışıyor
+        - Doesn't work / Çalışmıyor
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes / Notlar
