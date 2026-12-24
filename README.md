@@ -6,7 +6,6 @@
 
 <p align="center">
   <a href="../../releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Warhead500metalmonster/ppsspp-steam-public?style=for-the-badge&label=release&color=2a8db5&labelColor=0b2438"></a>
-  <a href="../../releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/Warhead500metalmonster/ppsspp-steam-public/PPSSPP-Steam.zip?style=for-the-badge&label=downloads&color=2a8db5&labelColor=0b2438"></a>
   <img alt="Status: in development" src="https://img.shields.io/badge/status-in%20development-e0a030?style=for-the-badge&labelColor=0b2438">
   <a href="LICENSE.TXT"><img alt="License: GPL-2.0-or-later" src="https://img.shields.io/badge/license-GPL--2.0--or--later-2a8db5?style=for-the-badge&labelColor=0b2438"></a>
 </p>

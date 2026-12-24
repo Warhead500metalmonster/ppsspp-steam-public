@@ -6,7 +6,6 @@
 
 <p align="center">
   <a href="../../releases/latest"><img alt="Son sürüm" src="https://img.shields.io/github/v/release/Warhead500metalmonster/ppsspp-steam-public?style=for-the-badge&label=s%C3%BCr%C3%BCm&color=2a8db5&labelColor=0b2438"></a>
-  <a href="../../releases"><img alt="İndirme" src="https://img.shields.io/github/downloads/Warhead500metalmonster/ppsspp-steam-public/PPSSPP-Steam.zip?style=for-the-badge&label=indirme&color=2a8db5&labelColor=0b2438"></a>
   <img alt="Durum: geliştiriliyor" src="https://img.shields.io/badge/durum-geli%C5%9Ftiriliyor-e0a030?style=for-the-badge&labelColor=0b2438">
 </p>
 
