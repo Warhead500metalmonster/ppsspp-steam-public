@@ -5,10 +5,17 @@ server and relay. Needs a running Steam, and no PPSSPP with a game open. The fol
 steam_api64.dll and a steam_appid.txt saying 480.
 
     python Tools/steam_tunnel_test.py FOLDER_WITH_THE_EXE
+
+With more arguments it measures how steadily 60 datagrams a second get through a bad connection:
+
+    python Tools/steam_tunnel_test.py FOLDER_WITH_THE_EXE LAG_MS LOSS_PERCENT [PROTOCOL]
+
+LAG_MS and LOSS_PERCENT apply in each direction. PROTOCOL 1 is without the datagram handling.
 """
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -19,11 +26,11 @@ failed = False
 
 
 class Helper:
-    def __init__(self, folder, name):
+    def __init__(self, folder, name, env={}):
         self.name, self.lines = name, []
         self.p = subprocess.Popen([os.path.join(folder, 'PPSSPPSteam.exe')], cwd=folder,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  env={**os.environ, 'PPSSPP_STEAM_TEST': '1'}, creationflags=subprocess.CREATE_NO_WINDOW)
+                                  env={**os.environ, 'PPSSPP_STEAM_TEST': '1', **env}, creationflags=subprocess.CREATE_NO_WINDOW)
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -50,6 +57,77 @@ def check(what, ok):
     return ok
 
 
+def connect_helpers(host, client):
+    if not check('connected to Steam', host.wait('^ready') and client.wait('^ready')):
+        return False
+    host.send('host')
+    host.wait('^override host')
+    client.send('join 1 0')
+    ok = client.wait('SteamConnected') and host.wait('SteamPlayerJoined')
+    time.sleep(0.5)  # For the protocol version to get across.
+    return check('control connection', ok)
+
+
+def frame(number, size=200):
+    data = struct.pack('<Id', number, time.perf_counter()).ljust(size, b'x')
+    return struct.pack('<8sHI', b'mac', 1, len(data)) + data
+
+
+def receive_frames(s, count, out):
+    try:
+        for _ in range(count):
+            size = struct.unpack('<8sHI', receive(s, 14))[2]
+            number, sent = struct.unpack('<Id', receive(s, size)[:12])
+            now = time.perf_counter()
+            out.append((number, now, (now - sent) * 1000))
+    except (OSError, struct.error):
+        pass
+
+
+def send_frames(s, count):
+    start = time.perf_counter()
+    for i in range(count):
+        s.sendall(frame(i))
+        time.sleep(max(0, start + (i + 1) / 60 - time.perf_counter()))
+
+
+def measure(host, client):
+    """The relay's side of a PDP connection, with datagrams going both ways."""
+    count = 60 * 20
+    if not connect_helpers(host, client):
+        return
+    server = socket.socket()
+    server.bind(('127.0.0.1', 27313))
+    server.listen(1)
+    server.settimeout(10)
+    a = socket.create_connection(('127.0.0.1', 27313 + OFFSET), 5)
+    a.sendall(struct.pack('<i8sH8sH', 0, b'mac', 1, b'', 0))
+    b, _ = server.accept()
+    for s in (a, b):
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.settimeout(5)
+    check('init packet', len(receive(b, 24)) == 24)
+    got = {'to host': [], 'to client': []}
+    threads = [threading.Thread(target=receive_frames, args=(b, count, got['to host'])),
+               threading.Thread(target=receive_frames, args=(a, count, got['to client'])),
+               threading.Thread(target=send_frames, args=(a, count)), threading.Thread(target=send_frames, args=(b, count))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for name, frames in got.items():
+        check(f'{name}: all {count} arrived once', sorted(f[0] for f in frames) == list(range(count)))
+        gaps = sorted((y[1] - x[1]) * 1000 for x, y in zip(frames, frames[1:]))
+        delays = sorted(f[2] for f in frames)
+        order = sum(y[0] < x[0] for x, y in zip(frames, frames[1:]))
+        print(f'      delay: median {delays[len(delays) // 2]:.0f} ms, 99% {delays[len(delays) * 99 // 100]:.0f} ms, worst {delays[-1]:.0f} ms; '
+              f'nothing for over 50 ms: {sum(g > 50 for g in gaps)} times, longest {gaps[-1]:.0f} ms; out of order: {order}')
+    a.close()
+    time.sleep(0.5)
+    for h in (host, client):
+        print('      ' + h.name + ':', next((l for l in h.lines if 'datagrams received' in l), '-'))
+
+
 def echo_server(port):
     s = socket.socket()
     s.bind(('127.0.0.1', port))
@@ -73,7 +151,7 @@ def echo_server(port):
 def receive(s, count):
     got = bytearray()
     while len(got) < count:
-        data = s.recv(65536)
+        data = s.recv(count - len(got))
         if not data:
             break
         got += data
@@ -99,6 +177,9 @@ def run(host, client):
             s.settimeout(10)
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             data = os.urandom(1000000)
+            if port == 27313:
+                # The relay's packet for starting a PTP connection comes first, the rest is up to them.
+                data = struct.pack('<i', 2) + data
             threading.Thread(target=s.sendall, args=(data,), daemon=True).start()
             check(f'{port}: 1 MB there and back', receive(s, len(data)) == data)
             times = []
@@ -116,9 +197,17 @@ def run(host, client):
 
 def main():
     folder = os.path.abspath(sys.argv[1])
-    helpers = [Helper(folder, 'host'), Helper(folder, 'client')]
+    env = {}
+    if len(sys.argv) > 2:
+        env = {'PPSSPP_STEAM_TEST_LAG': sys.argv[2], 'PPSSPP_STEAM_TEST_LOSS': sys.argv[3]}
+        if len(sys.argv) > 4:
+            env['PPSSPP_STEAM_TEST_PROTOCOL'] = sys.argv[4]
+    helpers = [Helper(folder, 'host', env), Helper(folder, 'client', env)]
     try:
-        run(*helpers)
+        if env:
+            measure(*helpers)
+        else:
+            run(*helpers)
     except OSError as e:
         check(str(e), False)
     finally:

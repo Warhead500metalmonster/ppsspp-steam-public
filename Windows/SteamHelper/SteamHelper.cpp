@@ -24,7 +24,7 @@
 //        override <host|client|clear> | status <role> <members> <hostName>
 //        friends <count>, then that many: friend <steamId> <lobbyId> <name>\t<game title>
 //        online <count>, then that many: on <steamId> <name>
-//        peers <count>, then that many: peer <up> <ping> <discId or -> <name>\t<game title>
+//        peers <count>, then that many: peer <up> <ping> <loss %> <discId or -> <name>\t<game title>
 //
 // It quits when stdin closes, which is also what happens when PPSSPP exits or crashes.
 //
@@ -36,9 +36,19 @@
 // lasts. It shows whether the two can reach each other before any game is running, measures the ping,
 // and tells each side which game the other has open.
 //
+// Games send most of what they do in a race as datagrams (PDP), many times a second. Carried as one
+// reliable stream, a single lost packet holds up all that follow it until it's been sent again, and the
+// other cars stop and then jump. So relay connections between two helpers that both know it
+// (PROTOCOL >= 2) go to DATAGRAM_VPORT instead, where each datagram is sent at once as an unreliable
+// message that repeats the two before it, and once more reliably in case all of those get lost. The
+// receiver puts them back in order. A message there starts with a byte saying what it has: 'R' for
+// stream data (the relay's init packet, and everything on PTP connections) or 'D' for datagrams.
+//
 // Steam doesn't connect an account to itself over P2P. To test on one machine, set PPSSPP_STEAM_TEST=1
 // for both sides: they connect over 127.0.0.1 (TEST_STEAM_PORT + virtual port), and the client listens
-// on its usual ports + TEST_PORT_OFFSET.
+// on its usual ports + TEST_PORT_OFFSET. PPSSPP_STEAM_TEST_LAG (ms) and PPSSPP_STEAM_TEST_LOSS (%) then
+// make the connection worse in each direction, and PPSSPP_STEAM_TEST_PROTOCOL=1 acts like the first
+// version.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -52,8 +62,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -68,7 +80,20 @@ const uint32_t SPACEWAR_APP_ID = 480;
 const uint16_t TUNNEL_PORTS[] = { 27312, 27313 };
 const int NUM_TUNNEL_PORTS = 2;
 const int CONTROL_VPORT = NUM_TUNNEL_PORTS;
-const int NUM_VPORTS = NUM_TUNNEL_PORTS + 1;
+const int DATAGRAM_VPORT = NUM_TUNNEL_PORTS + 1;
+const int NUM_VPORTS = NUM_TUNNEL_PORTS + 2;
+const int RELAY_INDEX = 1;  // In TUNNEL_PORTS.
+const int PROTOCOL = 2;
+// From aemu_postoffice_packets.h: the packet that starts a connection, and the header of a datagram.
+const size_t RELAY_INIT_SIZE = 24;
+const size_t RELAY_PDP_HEADER_SIZE = 14;
+const size_t RELAY_PDP_SIZE_OFFSET = 10;
+const uint32_t RELAY_PDP_MAX = 10 * 1024;
+// Repeated datagrams must leave the message small enough for one packet.
+const size_t MAX_REPEATED = 2;
+const size_t MAX_DATAGRAM_MESSAGE = 1100;
+// How long datagrams wait for a missing one before them.
+const ULONGLONG REORDER_WAIT_MS = 40;
 const uint16_t TEST_STEAM_PORT = 27420;
 const uint16_t TEST_PORT_OFFSET = 1000;
 // Why a connection was closed, for the other side.
@@ -163,6 +188,19 @@ struct Pipe {
 	std::vector<char> toSteam;
 	std::vector<char> toTcp;
 	size_t toTcpOffset = 0;
+
+	// The rest is for DATAGRAM_VPORT.
+	bool datagrams = false;
+	enum Kind { UNKNOWN, STREAM, PDP } kind = UNKNOWN;
+	bool client = false;
+	uint32_t sendSeq = 0;
+	std::deque<std::string> sent;  // The last few datagrams, for repeating.
+	bool started = false;          // The init packet has come, datagrams can follow.
+	uint32_t nextSeq = 1;
+	std::map<uint32_t, std::string> held;  // Came before the ones they follow.
+	std::set<uint32_t> skipped;            // Given up on, but still welcome.
+	ULONGLONG heldUntil = 0;
+	int received = 0, repaired = 0, late = 0;
 };
 
 // The other end of a control connection: the host for a client, each client for the host.
@@ -171,6 +209,8 @@ struct Peer {
 	HSteamNetConnection conn = k_HSteamNetConnection_Invalid;
 	bool up = false;
 	int ping = -1;
+	int loss = -1;
+	int protocol = 1;
 	std::string gameId = "-";
 	std::string gameTitle;
 };
@@ -209,6 +249,10 @@ private:
 	void AcceptLocal();
 	void PumpPipe(Pipe &pipe);
 	void PumpToTcp(Pipe &pipe);
+	bool SendDatagrams(Pipe &pipe);
+	void ReceiveDatagrams(Pipe &pipe, const char *data, size_t size);
+	void ReceiveDatagram(Pipe &pipe, uint32_t seq, std::string data, bool repeat);
+	void ReleaseHeld(Pipe &pipe);
 	void PumpPeers();
 	void ConnectControl();
 	// Makes it non-blocking, and has it end the wait in Pump().
@@ -239,6 +283,7 @@ private:
 	std::string gameId_ = "-";
 	std::string gameTitle_;
 	bool test_ = false;
+	int protocol_ = PROTOCOL;
 	HANDLE socketEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	HANDLE timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 	bool steamQuit_ = false;
@@ -259,6 +304,15 @@ Session::Session() {
 	for (int i = 0; i < NUM_TUNNEL_PORTS; i++)
 		localListen_[i] = INVALID_SOCKET;
 	test_ = GetEnvironmentVariableA("PPSSPP_STEAM_TEST", nullptr, 0) > 0;
+	if (test_) {
+		char value[16]{};
+		if (GetEnvironmentVariableA("PPSSPP_STEAM_TEST_LAG", value, sizeof(value)) > 0)
+			SteamNetworkingUtils()->SetGlobalConfigValueInt32(k_ESteamNetworkingConfig_FakePacketLag_Send, atoi(value));
+		if (GetEnvironmentVariableA("PPSSPP_STEAM_TEST_LOSS", value, sizeof(value)) > 0)
+			SteamNetworkingUtils()->SetGlobalConfigValueFloat(k_ESteamNetworkingConfig_FakePacketLoss_Send, (float)atof(value));
+		if (GetEnvironmentVariableA("PPSSPP_STEAM_TEST_PROTOCOL", value, sizeof(value)) > 0)
+			protocol_ = atoi(value);
+	}
 	// Called on other threads too, which is fine for Out().
 	SteamNetworkingUtils()->SetDebugOutputFunction(k_ESteamNetworkingSocketsDebugOutputType_Warning, [](ESteamNetworkingSocketsDebugOutputType, const char *text) {
 		Log(text);
@@ -517,6 +571,10 @@ void Session::OnControlStatus(SteamNetConnectionStatusChangedCallback_t *info) {
 	switch (info->m_info.m_eState) {
 	case k_ESteamNetworkingConnectionState_Connected:
 		peer->up = true;
+		{
+			std::string hello = "protocol " + std::to_string(protocol_);
+			net->SendMessageToConnection(peer->conn, hello.data(), (uint32)hello.size(), k_nSteamNetworkingSend_ReliableNoNagle, nullptr);
+		}
 		SendGame(*peer);
 		Out((role_ == ROLE_HOST ? "msg success SteamPlayerJoined " : "msg success SteamConnected ") + name);
 		break;
@@ -569,6 +627,8 @@ void Session::PumpPeers() {
 		for (int i = 0; i < count; i++) {
 			std::string text((const char *)msgs[i]->m_pData, std::min<size_t>(msgs[i]->m_cbSize, 256));
 			msgs[i]->Release();
+			if (text.compare(0, 9, "protocol ") == 0)
+				peer.protocol = atoi(text.c_str() + 9);
 			if (text.compare(0, 5, "game ") != 0)
 				continue;
 			size_t sp = text.find(' ', 5);
@@ -577,7 +637,12 @@ void Session::PumpPeers() {
 		}
 		SteamNetConnectionRealTimeStatus_t rt;
 		if (measure && net->GetConnectionRealTimeStatus(peer.conn, &rt, 0, nullptr) == k_EResultOK)
+{
 			peer.ping = rt.m_nPing;
+			// < 0 if not known yet.
+			float quality = std::min(rt.m_flConnectionQualityLocal, rt.m_flConnectionQualityRemote);
+			peer.loss = quality < 0.0f ? -1 : (int)((1.0f - quality) * 100.0f + 0.5f);
+		}
 	}
 	SendPeers();
 }
@@ -660,12 +725,13 @@ void Session::OnConnectionStatus(SteamNetConnectionStatusChangedCallback_t *info
 		SetNoDelay(s);
 		sockaddr_in addr{};
 		addr.sin_family = AF_INET;
-		addr.sin_port = htons(TUNNEL_PORTS[vport]);
+		addr.sin_port = htons(TUNNEL_PORTS[vport == DATAGRAM_VPORT ? RELAY_INDEX : vport]);
 		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 		connect(s, (sockaddr *)&addr, sizeof(addr));
 		auto p = std::make_unique<Pipe>();
 		p->tcp = s;
 		p->conn = conn;
+		p->datagrams = vport == DATAGRAM_VPORT;
 		p->tcpUp = false;
 		p->tcpDeadline = GetTickCount64() + 1500;
 		pipes_.push_back(std::move(p));
@@ -760,6 +826,8 @@ Pipe *Session::FindPipe(HSteamNetConnection conn) {
 }
 
 void Session::ClosePipe(Pipe &pipe, bool linger) {
+	if (!pipe.dead && pipe.received > 0)
+		Log("datagrams received: " + std::to_string(pipe.received) + ", from a repeat: " + std::to_string(pipe.repaired) + ", late: " + std::to_string(pipe.late));
 	if (pipe.conn != k_HSteamNetConnection_Invalid) {
 		SteamNetworkingSockets()->CloseConnection(pipe.conn, 0, nullptr, linger);
 		pipe.conn = k_HSteamNetConnection_Invalid;
@@ -781,7 +849,8 @@ void Session::AcceptLocal() {
 				break;
 			WatchSocket(s);
 			SetNoDelay(s);
-			HSteamNetConnection conn = ConnectToHost(i);
+			bool datagrams = i == RELAY_INDEX && protocol_ >= 2 && peers_[0].protocol >= 2;
+			HSteamNetConnection conn = ConnectToHost(datagrams ? DATAGRAM_VPORT : i);
 			if (conn == k_HSteamNetConnection_Invalid) {
 				closesocket(s);
 				continue;
@@ -789,6 +858,9 @@ void Session::AcceptLocal() {
 			auto p = std::make_unique<Pipe>();
 			p->tcp = s;
 			p->conn = conn;
+			p->datagrams = datagrams;
+			p->client = true;
+			p->started = true;
 			pipes_.push_back(std::move(p));
 		}
 	}
@@ -828,14 +900,21 @@ void Session::PumpPipe(Pipe &pipe) {
 		}
 		if (got == 0 || WSAGetLastError() != WSAEWOULDBLOCK) {
 			// The local side closed: send what's left and let Steam close after it.
-			if (pipe.steamUp && !pipe.toSteam.empty())
+			if (pipe.steamUp && pipe.datagrams)
+				SendDatagrams(pipe);
+			else if (pipe.steamUp && !pipe.toSteam.empty())
 				net->SendMessageToConnection(pipe.conn, pipe.toSteam.data(), (uint32)pipe.toSteam.size(), k_nSteamNetworkingSend_ReliableNoNagle, nullptr);
 			ClosePipe(pipe, true);
 			return;
 		}
 		break;
 	}
-	if (pipe.steamUp) {
+	if (pipe.steamUp && pipe.datagrams) {
+		if (!SendDatagrams(pipe)) {
+			ClosePipe(pipe, false);
+			return;
+		}
+	} else if (pipe.steamUp) {
 		size_t sent = 0;
 		while (sent < pipe.toSteam.size()) {
 			size_t len = std::min(CHUNK, pipe.toSteam.size() - sent);
@@ -853,6 +932,157 @@ void Session::PumpPipe(Pipe &pipe) {
 	}
 
 	PumpToTcp(pipe);
+}
+
+// Sends what's in toSteam as messages for DATAGRAM_VPORT. False if the connection is gone.
+bool Session::SendDatagrams(Pipe &pipe) {
+	ISteamNetworkingSockets *net = SteamNetworkingSockets();
+	std::vector<char> &in = pipe.toSteam;
+	size_t used = 0;
+	bool ok = true;
+	while (ok) {
+		const char *data = in.data() + used;
+		size_t left = in.size() - used;
+		size_t take;
+		std::string msg;
+		bool datagram = false;
+		if (pipe.kind == Pipe::PDP) {
+			uint32_t size;
+			if (left < RELAY_PDP_HEADER_SIZE)
+				break;
+			memcpy(&size, data + RELAY_PDP_SIZE_OFFSET, sizeof(size));
+			if (size > RELAY_PDP_MAX) {
+				Log("bad datagram size from PPSSPP");
+				ok = false;
+				break;
+			}
+			take = RELAY_PDP_HEADER_SIZE + size;
+			if (left < take)
+				break;
+			datagram = true;
+		} else if (pipe.kind == Pipe::STREAM) {
+			if (left == 0)
+				break;
+			take = std::min(CHUNK, left);
+			msg = "R" + std::string(data, take);
+		} else {
+			// The client side starts with the init packet. The host's waits for that to come.
+			if (!pipe.client || left < RELAY_INIT_SIZE)
+				break;
+			take = RELAY_INIT_SIZE;
+			msg = "R" + std::string(data, take);
+		}
+
+		std::string current;
+		if (datagram) {
+			current.assign(data, take);
+			uint32_t seq = pipe.sendSeq + 1;
+			uint32_t size = (uint32_t)take;
+			msg = "D";
+			msg.append((const char *)&seq, 4).append((const char *)&size, 4).append(current);
+		}
+		EResult r = net->SendMessageToConnection(pipe.conn, msg.data(), (uint32)msg.size(), datagram ? k_nSteamNetworkingSend_Reliable : k_nSteamNetworkingSend_ReliableNoNagle, nullptr);
+		if (r == k_EResultLimitExceeded)
+			break;  // Steam's buffer is full, try again later.
+		if (r != k_EResultOK) {
+			ok = false;
+			break;
+		}
+		if (datagram) {
+			pipe.sendSeq++;
+			// The quick copy, oldest first, with those before it that fit. NoNagle also gets the
+			// reliable one going, usually in the same packet.
+			size_t total = msg.size();
+			size_t repeats = 0;
+			while (repeats < pipe.sent.size() && total + pipe.sent[repeats].size() + 8 <= MAX_DATAGRAM_MESSAGE) {
+				total += pipe.sent[repeats].size() + 8;
+				repeats++;
+			}
+			std::string quick = "D";
+			for (size_t i = repeats; i-- > 0; ) {
+				uint32_t seq = pipe.sendSeq - 1 - (uint32_t)i;
+				uint32_t size = (uint32_t)pipe.sent[i].size();
+				quick.append((const char *)&seq, 4).append((const char *)&size, 4).append(pipe.sent[i]);
+			}
+			quick.append(msg, 1, std::string::npos);
+			net->SendMessageToConnection(pipe.conn, quick.data(), (uint32)quick.size(), k_nSteamNetworkingSend_UnreliableNoNagle, nullptr);
+			pipe.sent.push_front(std::move(current));
+			if (pipe.sent.size() > MAX_REPEATED)
+				pipe.sent.pop_back();
+		} else if (pipe.kind == Pipe::UNKNOWN) {
+			int32_t type;
+			memcpy(&type, data, sizeof(type));
+			pipe.kind = type == 0 || type == 4 ? Pipe::PDP : Pipe::STREAM;
+		}
+		used += take;
+	}
+	in.erase(in.begin(), in.begin() + used);
+	return ok;
+}
+
+void Session::ReceiveDatagrams(Pipe &pipe, const char *data, size_t size) {
+	if (size < 1)
+		return;
+	if (data[0] == 'R') {
+		if (!pipe.client && pipe.kind == Pipe::UNKNOWN && size >= 1 + RELAY_INIT_SIZE) {
+			int32_t type;
+			memcpy(&type, data + 1, sizeof(type));
+			pipe.kind = type == 0 || type == 4 ? Pipe::PDP : Pipe::STREAM;
+			pipe.started = true;
+		}
+		pipe.toTcp.insert(pipe.toTcp.end(), data + 1, data + size);
+		return;
+	}
+	// The last one is the new one.
+	size_t pos = 1;
+	while (size - pos >= 8) {
+		uint32_t seq, len;
+		memcpy(&seq, data + pos, 4);
+		memcpy(&len, data + pos + 4, 4);
+		pos += 8;
+		if (len > size - pos || len < RELAY_PDP_HEADER_SIZE)
+			return;
+		ReceiveDatagram(pipe, seq, std::string(data + pos, len), pos + len < size);
+		pos += len;
+	}
+}
+
+void Session::ReceiveDatagram(Pipe &pipe, uint32_t seq, std::string data, bool repeat) {
+	if (seq < pipe.nextSeq) {
+		// Already had it, unless it was given up on.
+		if (pipe.skipped.erase(seq)) {
+			pipe.toTcp.insert(pipe.toTcp.end(), data.begin(), data.end());
+			pipe.late++;
+		}
+		return;
+	}
+	if (seq - pipe.nextSeq > 10000 || !pipe.held.emplace(seq, std::move(data)).second)
+		return;
+	pipe.received++;
+	if (repeat)
+		pipe.repaired++;
+}
+
+// Passes on the datagrams whose turn it is.
+void Session::ReleaseHeld(Pipe &pipe) {
+	if (!pipe.started)
+		return;
+	while (!pipe.held.empty()) {
+		auto first = pipe.held.begin();
+		if (first->first != pipe.nextSeq) {
+			ULONGLONG now = GetTickCount64();
+			if (pipe.heldUntil == 0)
+				pipe.heldUntil = now + REORDER_WAIT_MS;
+			if (now < pipe.heldUntil)
+				return;
+			for (uint32_t seq = pipe.nextSeq; seq < first->first; seq++)
+				pipe.skipped.insert(seq);
+		}
+		pipe.heldUntil = 0;
+		pipe.toTcp.insert(pipe.toTcp.end(), first->second.begin(), first->second.end());
+		pipe.nextSeq = first->first + 1;
+		pipe.held.erase(first);
+	}
 }
 
 // Steam -> TCP. New messages are only taken once the last ones have gone out.
@@ -873,13 +1103,22 @@ void Session::PumpToTcp(Pipe &pipe) {
 		pipe.toTcp.clear();
 		pipe.toTcpOffset = 0;
 
+		if (pipe.datagrams) {
+			ReleaseHeld(pipe);
+			if (!pipe.toTcp.empty())
+				continue;
+		}
+
 		SteamNetworkingMessage_t *msgs[32];
 		int count = net->ReceiveMessagesOnConnection(pipe.conn, msgs, 32);
 		if (count <= 0)
 			return;
 		for (int i = 0; i < count; i++) {
 			const char *data = (const char *)msgs[i]->m_pData;
-			pipe.toTcp.insert(pipe.toTcp.end(), data, data + msgs[i]->m_cbSize);
+			if (pipe.datagrams)
+				ReceiveDatagrams(pipe, data, msgs[i]->m_cbSize);
+			else
+				pipe.toTcp.insert(pipe.toTcp.end(), data, data + msgs[i]->m_cbSize);
 			msgs[i]->Release();
 		}
 	}
@@ -931,7 +1170,7 @@ void Session::SendOnline() {
 void Session::SendPeers() {
 	std::string all = "peers " + std::to_string(peers_.size());
 	for (const Peer &p : peers_)
-		all += "\npeer " + std::to_string((int)p.up) + " " + std::to_string(p.ping) + " " + p.gameId + " " + Clean(SteamFriends()->GetFriendPersonaName(p.id)) + "\t" + p.gameTitle;
+		all += "\npeer " + std::to_string((int)p.up) + " " + std::to_string(p.ping) + " " + std::to_string(p.loss) + " " + p.gameId + " " + Clean(SteamFriends()->GetFriendPersonaName(p.id)) + "\t" + p.gameTitle;
 	OutList(all, lastPeersText_);
 }
 

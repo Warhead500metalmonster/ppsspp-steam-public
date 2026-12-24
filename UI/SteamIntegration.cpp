@@ -220,6 +220,7 @@ void HandleLine(std::string line) {
 		SteamPeer p;
 		p.connected = Word(line) == "1";
 		p.ping = atoi(Word(line).c_str());
+		p.loss = atoi(Word(line).c_str());
 		p.gameId = Word(line);
 		if (p.gameId == "-") {
 			p.gameId.clear();

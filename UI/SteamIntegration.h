@@ -34,6 +34,7 @@ struct SteamFriend {
 struct SteamPeer {
 	bool connected = false;
 	int ping = -1;  // ms, < 0 if not known yet.
+	int loss = -1;  // Percentage of packets lost, < 0 if not known yet.
 	std::string name;
 	std::string gameId;  // Disc ID, empty if no game is open.
 	std::string gameTitle;

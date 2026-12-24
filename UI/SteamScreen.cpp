@@ -64,6 +64,9 @@ std::string SteamPanel::Describe(const SteamStatus &status) {
 		if (peer.ping >= 0) {
 			text += ", " + std::to_string(peer.ping) + " ms";
 		}
+		if (peer.loss > 0) {
+			text += ", " + ApplySafeSubstitutions(n->T("SteamPeerLoss", "%1 packet loss"), std::to_string(peer.loss) + "%");
+		}
 		if (peer.gameId.empty()) {
 			text += std::string(", ") + std::string(n->T("SteamPeerNoGame", "no game open"));
 		} else {
