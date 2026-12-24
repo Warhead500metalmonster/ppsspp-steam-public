@@ -52,7 +52,6 @@ public:
 	const char *tag() const override { return "Steam"; }
 
 protected:
-	bool FillVertical() const override { return true; }
 	UI::Size PopupWidth() const override { return 650; }
 
 	void CreatePopupContents(UI::ViewGroup *parent) override;

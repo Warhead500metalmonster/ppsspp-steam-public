@@ -21,7 +21,7 @@ jobs:
 
     - name: Build the Steam helper (PPSSPPSteam.exe)
       shell: cmd
-      run: cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /W3 /I ext\steamworks_sdk\public Windows\SteamHelper\SteamHelper.cpp /Fe:PPSSPPSteam.exe /Fo:SteamHelper.obj /link /SUBSYSTEM:CONSOLE ext\steamworks_sdk\redistributable_bin\win64\steam_api64.lib ws2_32.lib
+      run: cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /W3 /I ext\steamworks_sdk\public Windows\SteamHelper\SteamHelper.cpp Windows\SteamHelper\Update.cpp /Fe:PPSSPPSteam.exe /link /SUBSYSTEM:CONSOLE ext\steamworks_sdk\redistributable_bin\win64\steam_api64.lib ws2_32.lib
 
     - name: Upload
       uses: actions/upload-artifact@v4
@@ -55,7 +55,7 @@ jobs:
     - name: Create git-version.cpp
       shell: bash
       run: |
-        echo "const char *PPSSPP_GIT_VERSION = \"steam-$(git rev-parse --short HEAD)\";" > git-version.cpp
+        echo "const char *PPSSPP_GIT_VERSION = \"steam-${{ github.run_number }}-$(git rev-parse --short HEAD)\";" > git-version.cpp
         echo "#define PPSSPP_GIT_VERSION_NO_UPDATE 1" >> git-version.cpp
 
     - name: Set up the MSVC command line
@@ -66,7 +66,7 @@ jobs:
     # First, since it's quick and the part most likely to break.
     - name: Build the Steam helper (PPSSPPSteam.exe)
       shell: cmd
-      run: cl /nologo /O2 /EHsc /std:c++17 /MT /W3 /I ext\steamworks_sdk\public Windows\SteamHelper\SteamHelper.cpp /Fe:PPSSPPSteam.exe /Fo:SteamHelper.obj /link /SUBSYSTEM:CONSOLE ext\steamworks_sdk\redistributable_bin\win64\steam_api64.lib ws2_32.lib
+      run: cl /nologo /O2 /EHsc /std:c++17 /utf-8 /MT /W3 /I ext\steamworks_sdk\public Windows\SteamHelper\SteamHelper.cpp Windows\SteamHelper\Update.cpp /Fe:PPSSPPSteam.exe /link /SUBSYSTEM:CONSOLE ext\steamworks_sdk\redistributable_bin\win64\steam_api64.lib ws2_32.lib
 
     - name: Build
       run: msbuild /m /p:TrackFileAccess=false /p:Configuration=Release /p:Platform=x64 Windows/PPSSPP.sln

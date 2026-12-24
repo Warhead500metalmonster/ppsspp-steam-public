@@ -6,6 +6,7 @@
 
 - One player hosts from Settings > Networking > Steam multiplayer, the others join from the same page or by a Steam invite. Everyone needs this build, a running Steam, and the same game and region.
 - Steam runs in a helper process (`Windows/SteamHelper/SteamHelper.cpp`), as Valve's test app Spacewar (AppID 480).
+- **[Download the latest version](https://github.com/Warhead500metalmonster/ppsspp-steam-public/releases/latest)**, unpack it and run `PPSSPPWindows64.exe`. New versions install by themselves when PPSSPP is opened (Settings > General > Check for new versions turns that off).
 - To build it, get the [Steamworks SDK](https://partner.steamgames.com/downloads/list) and put its `public` and `redistributable_bin/win64` folders in `ext/steamworks_sdk`. The SDK isn't included, since its license doesn't allow that. `.github/workflows/steam-windows.yml` has the build steps.
 
 The original README follows.

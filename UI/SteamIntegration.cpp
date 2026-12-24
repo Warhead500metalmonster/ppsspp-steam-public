@@ -48,6 +48,8 @@ SteamStatus SteamIntegration::GetStatus() { return SteamStatus(); }
 #include <tlhelp32.h>
 
 #include "Common/Data/Text/I18n.h"
+#include "Common/File/DirListing.h"
+#include "Common/File/FileUtil.h"
 #include "Common/Log.h"
 #include "Common/StringUtils.h"
 #include "Common/System/OSD.h"
@@ -118,13 +120,8 @@ const MessageText g_messageTexts[] = {
 	{ "SteamNotRunning", "Couldn't connect to Steam. Is Steam running and logged in?" },
 };
 
-// Whether the Steam client is running and logged in. Its registry key also has a process ID, but that
-// can be an old one while Steam runs.
+// Whether the Steam client is running. If it isn't logged in, the helper finds out.
 bool SteamRunning() {
-	DWORD user = 0, size = sizeof(user);
-	if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"ActiveUser", RRF_RT_REG_DWORD, nullptr, &user, &size) != ERROR_SUCCESS || user == 0) {
-		return false;
-	}
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 	if (snapshot == INVALID_HANDLE_VALUE) {
 		return false;
@@ -174,11 +171,27 @@ void SplitTitle(const std::string &s, std::string *name, std::string *title) {
 	*title = tab == std::string::npos ? "" : s.substr(tab + 1);
 }
 
+// PSP/SYSTEM/steam_log.txt, for looking into problems after a game.
+void WriteSessionLog(const std::string &line) {
+	const Path path = GetSysDirectory(DIRECTORY_SYSTEM) / "steam_log.txt";
+	File::FileInfo info;
+	const bool startOver = File::GetFileInfo(path, &info) && info.size > 1024 * 1024;
+	FILE *f = File::OpenCFile(path, startOver ? "wb" : "ab");
+	if (!f) {
+		return;
+	}
+	SYSTEMTIME t;
+	GetLocalTime(&t);
+	fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d [%s] %s\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, PPSSPP_GIT_VERSION, line.c_str());
+	fclose(f);
+}
+
 void HandleLine(std::string line) {
 	std::string cmd = Word(line);
 	std::lock_guard<std::mutex> guard(g_mutex);
 	if (cmd == "log") {
 		INFO_LOG(Log::sceNet, "Steam: %s", line.c_str());
+		WriteSessionLog(line);
 	} else if (cmd == "ready") {
 		INFO_LOG(Log::sceNet, "Steam: helper ready");
 		g_status.initialized = true;
@@ -187,6 +200,7 @@ void HandleLine(std::string line) {
 			g_messages.push_back({ OSDType::MESSAGE_ERROR, "SteamNotRunning", "" });
 		}
 	} else if (cmd == "msg") {
+		WriteSessionLog(line);
 		std::string type = Word(line);
 		std::string key = Word(line);
 		g_messages.push_back({ ParseType(type), key, line });

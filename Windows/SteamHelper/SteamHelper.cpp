@@ -74,6 +74,9 @@
 #include "steam/isteamnetworkingsockets.h"
 #include "steam/isteamnetworkingutils.h"
 
+// Update.cpp: installs a downloaded version.
+int RunUpdate();
+
 namespace {
 
 const uint32_t SPACEWAR_APP_ID = 480;
@@ -201,6 +204,8 @@ struct Pipe {
 	std::set<uint32_t> skipped;            // Given up on, but still welcome.
 	ULONGLONG heldUntil = 0;
 	int received = 0, repaired = 0, late = 0;
+	ULONGLONG lastRelease = 0;
+	int longestGap = 0;  // Since the last statistics.
 };
 
 // The other end of a control connection: the host for a client, each client for the host.
@@ -270,6 +275,7 @@ private:
 	void SendOnline();
 	void SendPeers();
 	void SendStatus();
+	void LogStatistics();
 
 	Role role_ = ROLE_NONE;
 	CSteamID lobby_;
@@ -291,6 +297,7 @@ private:
 	ULONGLONG lastUnreachable_ = 0;
 	ULONGLONG lastNoGame_ = 0;
 	ULONGLONG lastPing_ = 0;
+	ULONGLONG lastStatistics_ = 0;
 	ULONGLONG lastFriends_ = 0;
 	std::string lastFriendsText_;
 	std::string lastOnlineText_;
@@ -1080,6 +1087,10 @@ void Session::ReleaseHeld(Pipe &pipe) {
 		}
 		pipe.heldUntil = 0;
 		pipe.toTcp.insert(pipe.toTcp.end(), first->second.begin(), first->second.end());
+		ULONGLONG released = GetTickCount64();
+		if (pipe.lastRelease != 0)
+			pipe.longestGap = std::max(pipe.longestGap, (int)(released - pipe.lastRelease));
+		pipe.lastRelease = released;
 		pipe.nextSeq = first->first + 1;
 		pipe.held.erase(first);
 	}
@@ -1182,6 +1193,23 @@ void Session::SendStatus() {
 	OutList("status " + std::to_string((int)role_) + " " + std::to_string(members) + " " + hostName, lastStatus_);
 }
 
+// For finding out afterwards what a session was like.
+void Session::LogStatistics() {
+	std::string text;
+	for (const Peer &p : peers_) {
+		if (p.up)
+			text += "ping " + std::to_string(p.ping) + " ms, loss " + std::to_string(std::max(p.loss, 0)) + "%; ";
+	}
+	for (auto &pipe : pipes_) {
+		if (pipe->received == 0)
+			continue;
+		text += "datagrams " + std::to_string(pipe->received) + ", repeated " + std::to_string(pipe->repaired) + ", late " + std::to_string(pipe->late) + ", longest gap " + std::to_string(pipe->longestGap) + " ms; ";
+		pipe->longestGap = 0;
+	}
+	if (!text.empty())
+		Log("stats: " + text);
+}
+
 void Session::Pump() {
 	SteamAPI_RunCallbacks();
 	AcceptLocal();
@@ -1199,6 +1227,11 @@ void Session::Pump() {
 		SendOnline();
 	}
 	SendStatus();
+	if (now - lastStatistics_ > 10000) {
+		lastStatistics_ = now;
+		if (!pipes_.empty())
+			LogStatistics();
+	}
 
 	// Local data ends the wait at once. Steam has nothing to wait on, so while a game is connected its
 	// side is looked at every half millisecond, which takes a high resolution timer.
@@ -1235,7 +1268,10 @@ void ReadInput() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+	if (argc > 1 && !strcmp(argv[1], "--update"))
+		return RunUpdate();
+
 	// Runs as Spacewar, Valve's test app that every Steam account can use.
 	SetEnvironmentVariableA("SteamAppId", "480");
 	SetEnvironmentVariableA("SteamGameId", "480");

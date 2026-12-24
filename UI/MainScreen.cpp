@@ -45,6 +45,7 @@
 #include "Common/System/OSD.h"
 #include "UI/GameSettingsScreen.h"
 #include "UI/SteamScreen.h"
+#include "UI/SteamUpdate.h"
 #include "UI/IAPScreen.h"
 #include "UI/RemoteISOScreen.h"
 #include "UI/DisplayLayoutScreen.h"
@@ -666,6 +667,21 @@ void MainScreen::CreateViews() {
 		return bar;
 	};
 
+	steamUpdateShown_ = SteamUpdate::State() == SteamUpdateState::Ready;
+	if (steamUpdateShown_) {
+		auto n = GetI18NCategory(I18NCat::NETWORKING);
+		UI::LinearLayout *updateBar = CreateDismissableBar(ApplySafeSubstitutions(n->T("SteamUpdateReady", "A new version is ready (%1)"), SteamUpdate::NewBuild()), "", []() {
+			SteamUpdate::Dismiss();
+		});
+		Choice *install = new Choice(n->T("SteamUpdateInstall", "Restart and update"), new LinearLayoutParams(0.0f, UI::Gravity::G_VCENTER));
+		install->OnClick.Add([](UI::EventParams &) {
+			SteamUpdate::Install();
+		});
+		updateBar->Insert(1, install);
+		updateBar->SetRoundCorners();
+		root_->Insert(0, updateBar);
+	}
+
 	if (!g_Config.sUpgradeMessage.empty()) {
 		auto di = GetI18NCategory(I18NCat::DIALOG);
 		std::string upgradeMessage(di->T("New version of PPSSPP available"));
@@ -769,6 +785,10 @@ void MainScreen::sendMessage(UIMessage message, const char *value) {
 
 void MainScreen::update() {
 	UIScreen::update();
+	SteamUpdate::Update();
+	if (!steamUpdateShown_ && SteamUpdate::State() == SteamUpdateState::Ready) {
+		RecreateViews();
+	}
 	UpdateUIState(UISTATE_MENU);
 
 #ifdef DARWIN_CLOUD_DOWNLOADS

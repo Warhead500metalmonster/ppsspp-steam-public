@@ -44,6 +44,7 @@
     <ClCompile Include="DiscordIntegration.cpp" />
     <ClCompile Include="SteamIntegration.cpp" />
     <ClCompile Include="SteamScreen.cpp" />
+    <ClCompile Include="SteamUpdate.cpp" />
     <ClCompile Include="DisplayLayoutScreen.cpp" />
     <ClCompile Include="DriverManagerScreen.cpp" />
     <ClCompile Include="EmuScreen.cpp" />
@@ -126,6 +127,7 @@
     <ClInclude Include="DiscordIntegration.h" />
     <ClInclude Include="SteamIntegration.h" />
     <ClInclude Include="SteamScreen.h" />
+    <ClInclude Include="SteamUpdate.h" />
     <ClInclude Include="DisplayLayoutScreen.h" />
     <ClInclude Include="DriverManagerScreen.h" />
     <ClInclude Include="EmuScreen.h" />

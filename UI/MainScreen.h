@@ -80,6 +80,7 @@ protected:
 	void OnLoadFile(UI::EventParams &e);
 	void OnGameSettings(UI::EventParams &e);
 	void OnSteam(UI::EventParams &e);
+	bool steamUpdateShown_ = false;
 	void OnCredits(UI::EventParams &e);
 	void OnPPSSPPOrg(UI::EventParams &e);
 	void OnForums(UI::EventParams &e);

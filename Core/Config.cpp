@@ -2055,6 +2055,10 @@ void Config::SetAdhocOverride(bool runBuiltInServer, const std::string &serverAd
 		adhocOverride_.savedBuiltInServer = bEnableAdhocServer;
 		adhocOverride_.savedRelayMode = iAdhocServerRelayMode;
 		adhocOverride_.savedServer = sProAdhocServer;
+		adhocOverride_.savedLagSync = bForceLagSync;
+		adhocOverride_.savedAutoFrameSkip = bAutoFrameSkip;
+		DoNotSaveSetting(&bForceLagSync);
+		DoNotSaveSetting(&bAutoFrameSkip);
 		DoNotSaveSetting(&bEnableWlan);
 		DoNotSaveSetting(&bEnableAdhocServer);
 		DoNotSaveSetting(&iAdhocServerRelayMode);
@@ -2075,6 +2079,8 @@ void Config::ClearAdhocOverride() {
 	bEnableAdhocServer = adhocOverride_.savedBuiltInServer;
 	iAdhocServerRelayMode = adhocOverride_.savedRelayMode;
 	sProAdhocServer = adhocOverride_.savedServer;
+	bForceLagSync = adhocOverride_.savedLagSync;
+	bAutoFrameSkip = adhocOverride_.savedAutoFrameSkip;
 }
 
 void Config::ApplyAdhocOverride() {
@@ -2084,6 +2090,10 @@ void Config::ApplyAdhocOverride() {
 	// the players all look like they're on 127.0.0.1 to the host, which the relay doesn't mind.
 	iAdhocServerRelayMode = (int)AdhocServerRelayMode::AlwaysOn;
 	sProAdhocServer = adhocOverride_.server;
+	// Without lag sync, what a game sends and receives waits for the end of a frame run in a burst.
+	// Automatic frame skipping would turn it off.
+	bForceLagSync = true;
+	bAutoFrameSkip = false;
 }
 
 void Config::ForceDefaultTouchLayout() {
@@ -2367,6 +2377,11 @@ constexpr int UPDATE_CHECK_FREQ = 5;
 
 void Config::CheckForUpdate() {
 	if (!bCheckForNewVersion || !SupportsUpgradeCheck()) {
+		return;
+	}
+	if (startsWith(PPSSPP_GIT_VERSION, "steam-")) {
+		// These have updates of their own (UI/SteamUpdate.cpp). The official ones don't have Steam.
+		sUpgradeMessage.clear();
 		return;
 	}
 

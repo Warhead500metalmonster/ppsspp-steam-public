@@ -86,6 +86,7 @@
     <ClCompile Include="DiscordIntegration.cpp" />
     <ClCompile Include="SteamIntegration.cpp" />
     <ClCompile Include="SteamScreen.cpp" />
+    <ClCompile Include="SteamUpdate.cpp" />
     <ClCompile Include="GPUDriverTestScreen.cpp">
       <Filter>Screens</Filter>
     </ClCompile>
@@ -299,6 +300,7 @@
     <ClInclude Include="DiscordIntegration.h" />
     <ClInclude Include="SteamIntegration.h" />
     <ClInclude Include="SteamScreen.h" />
+    <ClInclude Include="SteamUpdate.h" />
     <ClInclude Include="GPUDriverTestScreen.h">
       <Filter>Screens</Filter>
     </ClInclude>

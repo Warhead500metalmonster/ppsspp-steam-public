@@ -918,6 +918,8 @@ private:
 		bool savedBuiltInServer = false;
 		int savedRelayMode = 0;
 		std::string savedServer;
+		bool savedLagSync = false;
+		bool savedAutoFrameSkip = false;
 	};
 	void ApplyAdhocOverride();
 	AdhocOverride adhocOverride_;
