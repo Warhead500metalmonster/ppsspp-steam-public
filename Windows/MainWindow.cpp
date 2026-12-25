@@ -112,6 +112,7 @@ static std::wstring g_windowTitle;
 
 #define TIMER_CURSORUPDATE 1
 #define TIMER_CURSORMOVEUPDATE 2
+#define TIMER_CLOSE 3
 #define CURSORUPDATE_INTERVAL_MS 1000
 #define CURSORUPDATE_MOVE_TIMESPAN_MS 500
 
@@ -1015,6 +1016,13 @@ namespace MainWindow {
 				KillTimer(hWnd, TIMER_CURSORMOVEUPDATE);
 				return 0;
 
+			case TIMER_CLOSE:
+				if (MainThread_Ready()) {
+					KillTimer(hWnd, TIMER_CLOSE);
+					PostMessage(hWnd, WM_CLOSE, 0, 0);
+				}
+				return 0;
+
 			default:
 				break;
 			}
@@ -1098,6 +1106,12 @@ namespace MainWindow {
 
 		case WM_CLOSE:
 		{
+			if (!MainThread_Ready()) {
+				// The graphics are still starting on another thread. Drivers can crash if the window goes
+				// away under them, so close as soon as that's done.
+				SetTimer(hWnd, TIMER_CLOSE, 50, 0);
+				return 0;
+			}
 			if (ConfirmExit(hWnd)) {
 				DestroyWindow(hWnd);
 			}

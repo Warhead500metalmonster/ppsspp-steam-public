@@ -2186,6 +2186,10 @@ void NativeShutdown() {
 
 	System_Notify(SystemNotification::BEFORE_CONFIG_SAVE_ON_EXIT);
 
+	// Closed before the first frames were drawn, maybe. That's not a crash, so the next start shouldn't
+	// say so and switch to another backend.
+	ClearFailedGPUBackends();
+
 	g_Config.Save("NativeShutdown");
 
 	g_i18nrepo.LogMissingKeys();
