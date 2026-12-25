@@ -19,12 +19,12 @@
 // PPSSPP starts it (UI/SteamIntegration.cpp) and talks to it over stdin/stdout, a line per message:
 //
 //   in:  host | join <friendSteamId> <lobbyId or 0> | joinlobby <lobbyId> | invite <friendSteamId>
-//        leave | game <discId or -> <title>
+//        leave | game <discId or -> <title> | version <PPSSPP build number>
 //   out: ready | fail | log <text> | msg <info|success|warning|error> <key> [<extra>]
 //        override <host|client|clear> | status <role> <members> <hostName>
 //        friends <count>, then that many: friend <steamId> <lobbyId> <name>\t<game title>
 //        online <count>, then that many: on <steamId> <name>
-//        peers <count>, then that many: peer <up> <ping> <loss %> <discId or -> <name>\t<game title>
+//        peers <count>, then that many: peer <up> <ping> <loss %> <build or 0> <discId or -> <name>\t<game title>
 //
 // It quits when stdin closes, which is also what happens when PPSSPP exits or crashes.
 //
@@ -216,6 +216,8 @@ struct Peer {
 	int ping = -1;
 	int loss = -1;
 	int protocol = 1;
+	int build = 0;  // Of its PPSSPP, 0 if it doesn't say.
+	bool relayed = false;
 	std::string gameId = "-";
 	std::string gameTitle;
 };
@@ -290,6 +292,7 @@ private:
 	std::string gameTitle_;
 	bool test_ = false;
 	int protocol_ = PROTOCOL;
+	int build_ = 0;
 	HANDLE socketEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	HANDLE timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 	bool steamQuit_ = false;
@@ -353,6 +356,9 @@ void Session::Command(const std::string &line) {
 			bool sent = SteamMatchmaking()->InviteUserToLobby(lobby_, CSteamID(a));
 			Out(std::string(sent ? "msg success SteamInviteSent " : "msg error SteamInviteFailed ") + Clean(SteamFriends()->GetFriendPersonaName(CSteamID(a))));
 		}
+	} else if (line.compare(0, 8, "version ") == 0) {
+		// Comes before anything else, so there's nobody to tell yet.
+		build_ = atoi(line.c_str() + 8);
 	} else if (line.compare(0, 5, "game ") == 0) {
 		size_t sp = line.find(' ', 5);
 		gameId_ = CleanGameId(line.substr(5, sp == std::string::npos ? sp : sp - 5));
@@ -581,6 +587,8 @@ void Session::OnControlStatus(SteamNetConnectionStatusChangedCallback_t *info) {
 		{
 			std::string hello = "protocol " + std::to_string(protocol_);
 			net->SendMessageToConnection(peer->conn, hello.data(), (uint32)hello.size(), k_nSteamNetworkingSend_ReliableNoNagle, nullptr);
+			hello = "version " + std::to_string(build_);
+			net->SendMessageToConnection(peer->conn, hello.data(), (uint32)hello.size(), k_nSteamNetworkingSend_ReliableNoNagle, nullptr);
 		}
 		SendGame(*peer);
 		Out((role_ == ROLE_HOST ? "msg success SteamPlayerJoined " : "msg success SteamConnected ") + name);
@@ -636,6 +644,8 @@ void Session::PumpPeers() {
 			msgs[i]->Release();
 			if (text.compare(0, 9, "protocol ") == 0)
 				peer.protocol = atoi(text.c_str() + 9);
+			if (text.compare(0, 8, "version ") == 0)
+				peer.build = std::max(0, atoi(text.c_str() + 8));
 			if (text.compare(0, 5, "game ") != 0)
 				continue;
 			size_t sp = text.find(' ', 5);
@@ -646,6 +656,9 @@ void Session::PumpPeers() {
 		if (measure && net->GetConnectionRealTimeStatus(peer.conn, &rt, 0, nullptr) == k_EResultOK)
 {
 			peer.ping = rt.m_nPing;
+			SteamNetConnectionInfo_t info;
+			if (net->GetConnectionInfo(peer.conn, &info))
+				peer.relayed = (info.m_nFlags & k_nSteamNetworkConnectionInfoFlags_Relayed) != 0;
 			// < 0 if not known yet.
 			float quality = std::min(rt.m_flConnectionQualityLocal, rt.m_flConnectionQualityRemote);
 			peer.loss = quality < 0.0f ? -1 : (int)((1.0f - quality) * 100.0f + 0.5f);
@@ -1181,7 +1194,7 @@ void Session::SendOnline() {
 void Session::SendPeers() {
 	std::string all = "peers " + std::to_string(peers_.size());
 	for (const Peer &p : peers_)
-		all += "\npeer " + std::to_string((int)p.up) + " " + std::to_string(p.ping) + " " + std::to_string(p.loss) + " " + p.gameId + " " + Clean(SteamFriends()->GetFriendPersonaName(p.id)) + "\t" + p.gameTitle;
+		all += "\npeer " + std::to_string((int)p.up) + " " + std::to_string(p.ping) + " " + std::to_string(p.loss) + " " + std::to_string(p.build) + " " + p.gameId + " " + Clean(SteamFriends()->GetFriendPersonaName(p.id)) + "\t" + p.gameTitle;
 	OutList(all, lastPeersText_);
 }
 
@@ -1198,7 +1211,7 @@ void Session::LogStatistics() {
 	std::string text;
 	for (const Peer &p : peers_) {
 		if (p.up)
-			text += "ping " + std::to_string(p.ping) + " ms, loss " + std::to_string(std::max(p.loss, 0)) + "%; ";
+			text += "ping " + std::to_string(p.ping) + " ms, loss " + std::to_string(std::max(p.loss, 0)) + "%, " + (p.relayed ? "relayed" : "direct") + "; ";
 	}
 	for (auto &pipe : pipes_) {
 		if (pipe->received == 0)

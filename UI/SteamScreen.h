@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
 
 #include "Common/UI/PopupScreens.h"
@@ -25,7 +26,9 @@
 // loses the focus; the text about the players is updated in place.
 class SteamPanel : public UI::LinearLayout {
 public:
-	SteamPanel() : UI::LinearLayout(ORIENT_VERTICAL, new UI::LinearLayoutParams(UI::FILL_PARENT, UI::WRAP_CONTENT)) {
+	// restartGame is for the button shown when the open game doesn't use the session yet. Without it
+	// there's no button.
+	explicit SteamPanel(std::function<void()> restartGame = {}) : UI::LinearLayout(ORIENT_VERTICAL, new UI::LinearLayoutParams(UI::FILL_PARENT, UI::WRAP_CONTENT)), restartGame_(std::move(restartGame)) {
 		SetSpacing(0.0f);
 		Refresh();
 	}
@@ -39,12 +42,14 @@ private:
 	void Refresh();
 	static std::string Describe(const SteamStatus &status);
 	void Rebuild(const SteamStatus &status);
+	std::function<void()> restartGame_;
 	UI::TextView *text_ = nullptr;
 	bool inviting_ = false;
 	std::string key_;
 };
 
-// The panel on its own, opened from the main menu.
+// The panel on its own, opened from the main menu and the pause menu. Finishes with DR_YES if it
+// restarted the game.
 class SteamScreen : public UI::PopupScreen {
 public:
 	SteamScreen();
@@ -55,4 +60,8 @@ protected:
 	UI::Size PopupWidth() const override { return 650; }
 
 	void CreatePopupContents(UI::ViewGroup *parent) override;
+	void update() override;
+
+private:
+	bool restarted_ = false;
 };

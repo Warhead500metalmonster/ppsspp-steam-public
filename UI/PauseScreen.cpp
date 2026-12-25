@@ -61,6 +61,7 @@
 #include "UI/DevScreens.h"
 #include "UI/EmuScreen.h"
 #include "UI/PauseScreen.h"
+#include "UI/SteamScreen.h"
 #include "UI/LoadStateConfirmScreen.h"
 #include "UI/GameSettingsScreen.h"
 #include "UI/ReportScreen.h"
@@ -794,6 +795,12 @@ void GamePauseScreen::CreateViews() {
 		createGameConfig->SetEnabled(!bootPending_);
 	}
 
+	if (SteamIntegration::Available()) {
+		mainGroup->Add(new Choice(T(I18NCat::NETWORKING, "Steam multiplayer"), ImageID("I_WIFI")))->OnClick.Add([this](UI::EventParams &) {
+			screenManager()->push(new SteamScreen());
+		});
+	}
+
 	if (g_Config.bAchievementsEnable && Achievements::HasAchievementsOrLeaderboards()) {
 		mainGroup->Add(new Choice(ac->T("Achievements"), ImageID("I_ACHIEVEMENT")))->OnClick.Add([this](UI::EventParams &e) {
 			screenManager()->push(new RetroAchievementsListScreen(gamePath_));
@@ -946,6 +953,12 @@ void GamePauseScreen::CloseAfterStateLoad(const std::function<void(SaveState::Ca
 
 void GamePauseScreen::dialogFinished(const Screen *dialog, DialogResult dr) {
 	std::string tag = dialog->tag();
+	if (tag == "Steam") {
+		if (dr == DR_YES) {
+			FinishNextFrame(DR_BACK);  // It restarted the game.
+		}
+		return;
+	}
 	if (tag == "ScreenshotView") {
 		const ScreenshotViewScreen *view = static_cast<const ScreenshotViewScreen *>(dialog);
 		if (dr == DR_OK && view->LoadRequested()) {

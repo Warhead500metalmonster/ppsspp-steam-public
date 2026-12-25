@@ -15,11 +15,12 @@
 #include "Common/Data/Text/I18n.h"
 #include "Common/StringUtils.h"
 #include "Common/UI/ScrollView.h"
+#include "UI/PauseScreen.h"
 #include "UI/SteamScreen.h"
 
 void SteamPanel::Refresh() {
 	SteamStatus status = g_Steam.GetStatus();
-	std::string key = std::to_string((int)status.role) + (inviting_ ? "i" : "");
+	std::string key = std::to_string((int)status.role) + (inviting_ ? "i" : "") + (status.needsRestart ? "r" : "");
 	for (const auto &f : status.joinable) {
 		key += "|" + std::to_string(f.steamId) + "," + std::to_string(f.lobbyId) + "," + f.name + "," + f.gameTitle;
 	}
@@ -67,6 +68,9 @@ std::string SteamPanel::Describe(const SteamStatus &status) {
 		if (peer.loss > 0) {
 			text += ", " + ApplySafeSubstitutions(n->T("SteamPeerLoss", "%1 packet loss"), std::to_string(peer.loss) + "%");
 		}
+		if (SteamIntegration::Build() != 0 && peer.build < SteamIntegration::Build()) {
+			text += std::string(", ") + std::string(n->T("SteamPeerOldVersion", "older PPSSPP version"));
+		}
 		if (peer.gameId.empty()) {
 			text += std::string(", ") + std::string(n->T("SteamPeerNoGame", "no game open"));
 		} else {
@@ -101,6 +105,11 @@ void SteamPanel::Rebuild(const SteamStatus &status) {
 		}
 		return;
 	}
+	if (status.needsRestart && restartGame_) {
+		Add(new Choice(n->T("SteamRestartButton", "Restart the game to use this session"), ImageID("I_WARNING")))->OnClick.Add([this](EventParams &) {
+			restartGame_();
+		});
+	}
 	if (status.role == SteamSessionRole::Host) {
 		Add(new Choice(n->T("SteamInvite", "Invite Steam friends")))->OnClick.Add([this](EventParams &) {
 			inviting_ = !inviting_;
@@ -129,5 +138,18 @@ SteamScreen::SteamScreen() : UI::PopupScreen(T(I18NCat::NETWORKING, "Steam multi
 void SteamScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	using namespace UI;
 	ScrollView *scroll = parent->Add(new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f)));
-	scroll->Add(new SteamPanel());
+	scroll->Add(new SteamPanel([this]() {
+		ConfirmAndResetGame(screenManager(), [this]() {
+			// Maybe from a popup on top of this one, so not right now.
+			restarted_ = true;
+		});
+	}));
+}
+
+void SteamScreen::update() {
+	UI::PopupScreen::update();
+	if (restarted_) {
+		restarted_ = false;
+		TriggerFinish(DR_YES);
+	}
 }

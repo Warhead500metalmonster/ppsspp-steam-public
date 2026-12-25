@@ -35,6 +35,7 @@ struct SteamPeer {
 	bool connected = false;
 	int ping = -1;  // ms, < 0 if not known yet.
 	int loss = -1;  // Percentage of packets lost, < 0 if not known yet.
+	int build = 0;  // Of their PPSSPP, 0 if it's from before they said.
 	std::string name;
 	std::string gameId;  // Disc ID, empty if no game is open.
 	std::string gameTitle;
@@ -48,6 +49,8 @@ struct SteamStatus {
 	std::vector<SteamFriend> joinable;  // Friends hosting a session.
 	std::vector<SteamFriend> online;    // Friends to invite, while hosting.
 	std::vector<SteamPeer> peers;
+	// The open game was started before the session, so it doesn't use it yet.
+	bool needsRestart = false;
 };
 
 class SteamIntegration {
@@ -69,6 +72,8 @@ public:
 	void LeaveSession();
 
 	SteamStatus GetStatus();
+	// This PPSSPP's build number, 0 if it wasn't built for a release.
+	static int Build();
 };
 
 extern SteamIntegration g_Steam;

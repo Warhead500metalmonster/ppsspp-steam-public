@@ -29,9 +29,11 @@ void SteamIntegration::JoinFriend(uint64_t friendId, uint64_t lobbyId) {}
 void SteamIntegration::InviteFriend(uint64_t friendId) {}
 void SteamIntegration::LeaveSession() {}
 SteamStatus SteamIntegration::GetStatus() { return SteamStatus(); }
+int SteamIntegration::Build() { return 0; }
 
 #else
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <deque>
@@ -96,6 +98,9 @@ double g_nextGameCheck = 0.0;
 std::string g_sentGame;
 std::string g_gameId;
 std::string g_warnedMismatch;
+bool g_needsRestart = false;
+int g_badChecks = 0;
+double g_nextConnectionWarning = 0.0;
 
 // What the helper's messages say. %1 is a name.
 struct MessageText {
@@ -235,6 +240,7 @@ void HandleLine(std::string line) {
 		p.connected = Word(line) == "1";
 		p.ping = atoi(Word(line).c_str());
 		p.loss = atoi(Word(line).c_str());
+		p.build = atoi(Word(line).c_str());
 		p.gameId = Word(line);
 		if (p.gameId == "-") {
 			p.gameId.clear();
@@ -309,6 +315,29 @@ void CloseHelper() {
 	g_running = false;
 	g_exited = false;
 	g_sentGame.clear();
+}
+
+// Says so when a bad connection is what makes the other players stop and jump.
+void WarnAboutConnection() {
+	const int BAD_PING = 180;
+	const int BAD_LOSS = 5;
+	const SteamPeer *bad = nullptr;
+	const SteamStatus status = g_Steam.GetStatus();
+	for (const SteamPeer &peer : status.peers) {
+		if (peer.connected && (peer.ping >= BAD_PING || peer.loss >= BAD_LOSS)) {
+			bad = &peer;
+		}
+	}
+	// A single bad moment isn't worth a message.
+	g_badChecks = bad ? g_badChecks + 1 : 0;
+	const double now = time_now_d();
+	if (g_badChecks < 5 || now < g_nextConnectionWarning) {
+		return;
+	}
+	g_nextConnectionWarning = now + 90.0;
+	auto n = GetI18NCategory(I18NCat::NETWORKING);
+	std::string text = ApplySafeSubstitutions(n->T("SteamBadConnection", "The connection to %1 is weak: %2 ms, %3 packet loss"), bad->name, std::to_string(bad->ping), std::to_string(std::max(bad->loss, 0)) + "%");
+	g_OSD.Show(OSDType::MESSAGE_WARNING, text, 5.0f, "steam_connection");
 }
 
 // Tells the helper (and through it the other players) which game is open, and warns if it's not the
@@ -415,6 +444,7 @@ bool SteamIntegration::EnsureInit(bool quiet) {
 	g_process = pi.hProcess;
 	g_toHelper = inWrite;
 	g_running = true;
+	Send("version " + std::to_string(Build()));
 	g_reader = std::thread(ReaderThread, outRead);
 	return true;
 }
@@ -440,9 +470,16 @@ void SteamIntegration::Update() {
 			EnsureInit(true);
 		}
 	}
+	if (!PSP_IsInited()) {
+		// The next game starts with the session's settings.
+		g_needsRestart = false;
+	}
 	if (g_running && now >= g_nextGameCheck) {
 		g_nextGameCheck = now + 1.0;
 		UpdateGame();
+		if (PSP_IsInited()) {
+			WarnAboutConnection();
+		}
 	}
 
 	std::deque<Pending> messages;
@@ -471,10 +508,12 @@ void SteamIntegration::Update() {
 			g_Config.SetAdhocOverride(false, "127.0.0.1");
 		} else {
 			g_Config.ClearAdhocOverride();
+			g_needsRestart = false;
 			continue;
 		}
 		if (PSP_IsInited()) {
 			// Ad hoc settings are read when the game starts its networking.
+			g_needsRestart = true;
 			g_OSD.Show(OSDType::MESSAGE_WARNING, n->T("SteamRestartGame", "Restart the game so it uses the Steam connection"), 8.0f);
 		}
 	}
@@ -499,9 +538,16 @@ void SteamIntegration::LeaveSession() {
 	Send("leave");
 }
 
+int SteamIntegration::Build() {
+	int build = 0;
+	return sscanf(PPSSPP_GIT_VERSION, "steam-%d-", &build) == 1 ? build : 0;
+}
+
 SteamStatus SteamIntegration::GetStatus() {
 	std::lock_guard<std::mutex> guard(g_mutex);
-	return g_status;
+	SteamStatus status = g_status;
+	status.needsRestart = g_needsRestart;
+	return status;
 }
 
 #endif
