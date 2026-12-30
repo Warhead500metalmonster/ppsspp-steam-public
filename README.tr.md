@@ -104,4 +104,15 @@ Nasıl çalıştığı, derleme adımları ve emeği geçenler [İngilizce sayfa
 
 ---
 
-[Anıl](https://github.com/Warhead500metalmonster) tarafından yapay zekâ kodlama asistanlarıyla birlikte yapıldı. PPSSPP gibi [GPL 2.0 ya da sonrası](LICENSE.TXT) ile lisanslıdır. PSP, Sony Interactive Entertainment'ın; Steam, Valve Corporation'ın markasıdır. Oyun dahil değildir.
+[Anıl](https://github.com/Warhead500metalmonster) tarafından yapay zekâ kodlama asistanlarıyla birlikte yapıldı.
+
+## Yasal
+
+- **Lisans.** PPSSPP gibi [GPL 2.0 ya da sonrası](LICENSE.TXT) ile sunulan özgür yazılımdır, hiçbir garanti verilmez. Yayınlanan sürümlerin kaynak kodu bu depodadır. Steam yardımcısının Steamworks SDK ile birleştirilmesi için [ek izni](Windows/SteamHelper/LICENSE-EXCEPTION.md) vardır. İndirilen paketteki `steam_api64.dll` Valve'ındır ve Valve'ın kendi şartlarına tabidir.
+- **Oyunlar.** Oyun dahil değildir, lütfen isteme. Sahip olduğun oyunlardan kendi çıkardığın kopyaları kullan ve yaşadığın yerin yasalarına uy.
+- **Markalar.** Resmi olmayan bir sürümdür. PPSSPP ekibi, Sony ve Valve ile bağlantısı yoktur, onlar tarafından desteklenmez. PSP ve PlayStation, Sony Interactive Entertainment'ın; Steam, Valve Corporation'ın markasıdır. Oyun adları sahiplerine aittir.
+- **Gizlilik.** Bu sürüm analiz, reklam ya da takip eklemez.
+  - **Steam** oturumları taşır. Arkadaşların Steam adını, oyun kurduğunu ve hangi oyunun açık olduğunu görür, Valve'ın gizlilik politikası geçerlidir. Steam ayarlarına göre bağlantı doğrudan kurulabilir, o zaman diğer oyuncuların bilgisayarları IP adresini görebilir.
+  - **GitHub**'a yeni sürüm sorulur. Her site gibi IP adresini görür.
+  - **Bilgisayarında** `memstick` klasöründeki `steam_log.txt`, oturumların ölçümlerini ve oyuncuların Steam adlarını tutar. Hiçbir yere gönderilmez.
+  - PPSSPP'nin kendi internet özellikleri PPSSPP'deki gibi çalışır.

@@ -161,4 +161,15 @@ Without the SDK you get a normal PPSSPP. For everything about the emulator itsel
 - [aemu_postoffice](https://github.com/Kethen/aemu_postoffice) by Kethen, the ad hoc relay in PPSSPP that this builds on.
 - Steamworks by Valve.
 
-Made by [Anıl](https://github.com/Warhead500metalmonster) together with AI coding assistants. Licensed under the [GPL 2.0 or later](LICENSE.TXT), like PPSSPP. PSP is a trademark of Sony Interactive Entertainment, and Steam of Valve Corporation. No games are included.
+Made by [Anıl](https://github.com/Warhead500metalmonster) together with AI coding assistants.
+
+## Legal
+
+- **License.** Free software under the [GPL 2.0 or later](LICENSE.TXT), like PPSSPP, and without any warranty. The source of every release is in this repository. The Steam helper has an [additional permission](Windows/SteamHelper/LICENSE-EXCEPTION.md) to be linked with the Steamworks SDK. `steam_api64.dll` in the download is Valve's and stays under Valve's own terms.
+- **Games.** No games are included, and please don't ask for them. Use copies you made from games you own, and follow the law where you live.
+- **Trademarks.** An unofficial build, not affiliated with or endorsed by the PPSSPP project, Sony or Valve. PSP and PlayStation are trademarks of Sony Interactive Entertainment, and Steam of Valve Corporation. Game names belong to their owners.
+- **Privacy.** This build adds no analytics, ads or tracking.
+  - **Steam** carries the sessions. Your friends see your Steam name, that you're hosting and which game is open, and Valve's own privacy policy applies. Depending on your Steam settings the connection can be direct, and then the other players' computers can see your IP address.
+  - **GitHub** is asked for new versions, and sees your IP address like any website.
+  - **On your PC**, `steam_log.txt` in the `memstick` folder keeps the measurements of your sessions and the players' Steam names. It isn't sent anywhere.
+  - PPSSPP's own online features work as they do in PPSSPP.
