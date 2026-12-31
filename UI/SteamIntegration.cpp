@@ -37,6 +37,7 @@ int SteamIntegration::Build() { return 0; }
 #include <atomic>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -99,6 +100,9 @@ std::string g_sentGame;
 std::string g_gameId;
 std::string g_warnedMismatch;
 bool g_needsRestart = false;
+std::string g_steamName;
+// When each friend who's hosting was last seen doing so.
+std::map<uint64_t, double> g_seenHosting;
 int g_badChecks = 0;
 double g_nextConnectionWarning = 0.0;
 
@@ -122,6 +126,8 @@ const MessageText g_messageTexts[] = {
 	{ "SteamPlayerLeft", "Steam: %1 left" },
 	{ "SteamInviteSent", "Steam: invited %1" },
 	{ "SteamInviteFailed", "Steam: couldn't invite %1" },
+	{ "SteamConnectionLost", "The Steam session has ended: the connection to Steam was lost" },
+	{ "SteamHelperFailed", "PPSSPPSteam.exe couldn't be started. Your antivirus may be blocking it." },
 	{ "SteamNotRunning", "Couldn't connect to Steam. Is Steam running and logged in?" },
 };
 
@@ -200,6 +206,8 @@ void HandleLine(std::string line) {
 	} else if (cmd == "ready") {
 		INFO_LOG(Log::sceNet, "Steam: helper ready");
 		g_status.initialized = true;
+	} else if (cmd == "name") {
+		g_steamName = line;
 	} else if (cmd == "fail") {
 		if (!g_quiet) {
 			g_messages.push_back({ OSDType::MESSAGE_ERROR, "SteamNotRunning", "" });
@@ -228,6 +236,7 @@ void HandleLine(std::string line) {
 		SteamFriend f;
 		f.steamId = strtoull(Word(line).c_str(), nullptr, 10);
 		f.lobbyId = strtoull(Word(line).c_str(), nullptr, 10);
+		f.hosting = Word(line) == "1";
 		SplitTitle(line, &f.name, &f.gameTitle);
 		g_joinableIncoming.push_back(f);
 	} else if (cmd == "on") {
@@ -278,8 +287,10 @@ void ReaderThread(HANDLE fromHelper) {
 	}
 	CloseHandle(fromHelper);
 	std::lock_guard<std::mutex> guard(g_mutex);
-	if (g_status.role != SteamSessionRole::None)
+	if (g_status.role != SteamSessionRole::None) {
 		g_overrides.push_back("clear");
+		g_messages.push_back({ OSDType::MESSAGE_WARNING, "SteamConnectionLost", "" });
+	}
 	g_status = SteamStatus();
 	g_joinableIncoming.clear();
 	g_onlineIncoming.clear();
@@ -338,6 +349,37 @@ void WarnAboutConnection() {
 	auto n = GetI18NCategory(I18NCat::NETWORKING);
 	std::string text = ApplySafeSubstitutions(n->T("SteamBadConnection", "The connection to %1 is weak: %2 ms, %3 packet loss"), bad->name, std::to_string(bad->ping), std::to_string(std::max(bad->loss, 0)) + "%");
 	g_OSD.Show(OSDType::MESSAGE_WARNING, text, 5.0f, "steam_connection");
+}
+
+// A nickname for games made from the Steam name. They can't be relied on to show more than ASCII.
+std::string GameNickname(std::string name) {
+	const char *const letters[][2] = {
+		{ "\xC4\xB1", "i" }, { "\xC4\xB0", "I" }, { "\xC5\x9F", "s" }, { "\xC5\x9E", "S" }, { "\xC4\x9F", "g" }, { "\xC4\x9E", "G" },
+		{ "\xC3\xBC", "u" }, { "\xC3\x9C", "U" }, { "\xC3\xB6", "o" }, { "\xC3\x96", "O" }, { "\xC3\xA7", "c" }, { "\xC3\x87", "C" },
+	};
+	for (const auto &letter : letters) {
+		name = ReplaceAll(name, letter[0], letter[1]);
+	}
+	return SanitizeString(name, StringRestriction::AlphaNumDashUnderscore, 1, 16);
+}
+
+// Says so when a friend starts hosting.
+void AnnounceHosts(double now) {
+	const SteamStatus status = g_Steam.GetStatus();
+	for (const SteamFriend &f : status.joinable) {
+		if (!f.hosting) {
+			continue;
+		}
+		auto seen = g_seenHosting.find(f.steamId);
+		// Not again if they were only gone for a moment.
+		const bool isNew = seen == g_seenHosting.end() || now - seen->second > 60.0;
+		g_seenHosting[f.steamId] = now;
+		if (isNew && status.role == SteamSessionRole::None) {
+			auto n = GetI18NCategory(I18NCat::NETWORKING);
+			std::string text = ApplySafeSubstitutions(n->T("SteamFriendHosting", "%1 is hosting a game. Open Steam multiplayer to join."), f.name);
+			g_OSD.Show(OSDType::MESSAGE_INFO, text, f.gameTitle, 6.0f, "steam_hosting");
+		}
+	}
 }
 
 // Tells the helper (and through it the other players) which game is open, and warns if it's not the
@@ -438,6 +480,10 @@ bool SteamIntegration::EnsureInit(bool quiet) {
 		CloseHandle(outRead);
 		CloseHandle(inWrite);
 		WARN_LOG(Log::sceNet, "Steam: couldn't start PPSSPPSteam.exe (%lu)", GetLastError());
+		if (!quiet) {
+			std::lock_guard<std::mutex> guard(g_mutex);
+			g_messages.push_back({ OSDType::MESSAGE_ERROR, "SteamHelperFailed", "" });
+		}
 		return false;
 	}
 	CloseHandle(pi.hThread);
@@ -480,14 +526,19 @@ void SteamIntegration::Update() {
 		if (PSP_IsInited()) {
 			WarnAboutConnection();
 		}
+		AnnounceHosts(now);
 	}
 
 	std::deque<Pending> messages;
 	std::deque<std::string> overrides;
+	std::string nickname;
 	{
 		std::lock_guard<std::mutex> guard(g_mutex);
 		messages.swap(g_messages);
 		overrides.swap(g_overrides);
+		if (!overrides.empty()) {
+			nickname = GameNickname(g_steamName);
+		}
 	}
 
 	auto n = GetI18NCategory(I18NCat::NETWORKING);
@@ -503,9 +554,9 @@ void SteamIntegration::Update() {
 
 	for (auto &o : overrides) {
 		if (o == "host") {
-			g_Config.SetAdhocOverride(true, "127.0.0.1");
+			g_Config.SetAdhocOverride(true, "127.0.0.1", nickname);
 		} else if (o == "client") {
-			g_Config.SetAdhocOverride(false, "127.0.0.1");
+			g_Config.SetAdhocOverride(false, "127.0.0.1", nickname);
 		} else {
 			g_Config.ClearAdhocOverride();
 			g_needsRestart = false;

@@ -26,6 +26,7 @@ enum class SteamSessionRole {
 struct SteamFriend {
 	uint64_t steamId = 0;
 	uint64_t lobbyId = 0;
+	bool hosting = false;    // Surely, rather than having something open that doesn't say.
 	std::string name;
 	std::string gameTitle;
 };

@@ -62,11 +62,29 @@ bool MoveWithRetries(const fs::path &from, const fs::path &to) {
 	return false;
 }
 
+// Moves the files in the backup to where they were. False if some couldn't be.
+bool RestoreBackup(const fs::path &backup, const fs::path &target) {
+	std::error_code ec;
+	std::vector<fs::path> files;
+	for (const auto &entry : fs::recursive_directory_iterator(backup, ec)) {
+		if (entry.is_regular_file())
+			files.push_back(entry.path().lexically_relative(backup));
+	}
+	bool ok = !ec;
+	for (const fs::path &file : files)
+		ok = MoveWithRetries(backup / file, target / file) && ok;
+	return ok;
+}
+
 // Returns what went wrong, or an empty string.
 std::wstring Install(const fs::path &zip, const fs::path &target) {
 	// On the same drive as the target, so that moving can't fail halfway through a file.
 	const fs::path unpacked = target / L"update.tmp";
+	const fs::path backup = unpacked / L"backup";
 	std::error_code ec;
+	// Left by an update that was cut short.
+	if (fs::exists(backup, ec) && !RestoreBackup(backup, target))
+		return L"can't put back the files in update.tmp\\backup";
 	fs::remove_all(unpacked, ec);
 	if (!fs::create_directory(unpacked, ec))
 		return L"can't write to the folder";
@@ -101,8 +119,6 @@ std::wstring Install(const fs::path &zip, const fs::path &target) {
 		return L"can't read the unpacked files";
 
 	// What's replaced goes to a backup, which is put back if something fails.
-	const fs::path backup = unpacked / L"backup";
-	std::vector<fs::path> done;
 	std::wstring failed;
 	for (const fs::path &file : files) {
 		fs::create_directories((target / file).parent_path(), ec);
@@ -111,17 +127,18 @@ std::wstring Install(const fs::path &zip, const fs::path &target) {
 			failed = L"can't replace " + file.wstring();
 			break;
 		}
-		done.push_back(file);
 		if (!MoveWithRetries(source / file, target / file)) {
 			failed = L"can't write " + file.wstring();
 			break;
 		}
 	}
 	if (!failed.empty()) {
-		for (const fs::path &file : done) {
-			if (fs::exists(backup / file, ec))
-				MoveWithRetries(backup / file, target / file);
-		}
+		// Without the backup there'd be nothing left of the files that couldn't be put back.
+		if (!RestoreBackup(backup, target))
+			return failed + L"\nThe old files are in update.tmp\\backup";
+	} else {
+		// If it can't all be deleted, it mustn't be taken for the backup of an unfinished update.
+		MoveWithRetries(backup, unpacked / L"old");
 	}
 	fs::remove_all(unpacked, ec);
 	return failed;
@@ -138,6 +155,11 @@ int RunUpdate() {
 	const fs::path zip = argv[3];
 	const fs::path target = argv[4];
 	const bool elevated = !wcscmp(argv[5], L"1");
+
+	// Two at once would delete each other's files. The first one opens PPSSPP again. Closed when we quit.
+	SetLastError(0);
+	if (!CreateMutexW(nullptr, FALSE, L"PPSSPPSteamUpdate") || GetLastError() == ERROR_ALREADY_EXISTS)
+		return 4;
 
 	if (HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid)) {
 		DWORD result = WaitForSingleObject(process, 60000);

@@ -901,10 +901,10 @@ public:
 	void ForceDefaultTouchLayout();
 
 	// While a Steam session runs, ad hoc goes through its tunnel: WLAN on, relay always on, the server
-	// at serverAddress, and the built-in server on only for the host. Kept over game-specific configs
-	// and never saved; ClearAdhocOverride() puts the previous values back. The settings it touches
-	// stay unsaved for the rest of the run.
-	void SetAdhocOverride(bool runBuiltInServer, const std::string &serverAddress);
+	// at serverAddress, and the built-in server on only for the host. A nickname that's still the
+	// default becomes the given one, so the players can tell each other apart. Kept over game-specific
+	// configs and never saved; ClearAdhocOverride() puts the previous values back.
+	void SetAdhocOverride(bool runBuiltInServer, const std::string &serverAddress, const std::string &nickname);
 	void ClearAdhocOverride();
 	bool HasAdhocOverride() const { return adhocOverride_.active; }
 
@@ -913,6 +913,8 @@ private:
 		bool active = false;
 		bool runBuiltInServer = false;
 		std::string server;
+		std::string nickname;
+		bool nicknameApplied = false;
 		// What the settings were before the override.
 		bool savedWlan = false;
 		bool savedBuiltInServer = false;
@@ -920,8 +922,13 @@ private:
 		std::string savedServer;
 		bool savedLagSync = false;
 		bool savedAutoFrameSkip = false;
+		bool savedUseUdp = false;
+		int savedPortOffset = 0;
 	};
+	// Applying remembers the settings as they were, which reverting puts back.
 	void ApplyAdhocOverride();
+	void RevertAdhocOverride();
+	bool IsInAdhocOverride(const void *configSetting) const;
 	AdhocOverride adhocOverride_;
 
 	void LoadStandardControllerIni();

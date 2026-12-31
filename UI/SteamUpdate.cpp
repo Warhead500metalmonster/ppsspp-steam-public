@@ -166,6 +166,17 @@ bool CanWriteTo(const std::wstring &dir) {
 	return true;
 }
 
+// An installer (Windows/SteamHelper/Update.cpp) is at work: PPSSPP was opened again before it was done.
+bool Installing() {
+	HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE, L"PPSSPPSteamUpdate");
+	if (mutex) {
+		CloseHandle(mutex);
+		return true;
+	}
+	// One with administrator rights may not let us open it.
+	return GetLastError() == ERROR_ACCESS_DENIED;
+}
+
 // How often this build has been installed by itself. If that doesn't end with it running, something is
 // wrong, and trying at every start would keep PPSSPP from opening.
 int AutoTries(bool addOne) {
@@ -189,7 +200,7 @@ int AutoTries(bool addOne) {
 
 // Called when a download is ready.
 void PlanInstall(double now) {
-	if (now > AUTO_INSTALL_WITHIN || !CanWriteTo(ExeDir()) || AutoTries(false) >= MAX_AUTO_TRIES) {
+	if (now > AUTO_INSTALL_WITHIN || Installing() || !CanWriteTo(ExeDir()) || AutoTries(false) >= MAX_AUTO_TRIES) {
 		return;
 	}
 	g_installAt = now + 3.0;
@@ -208,8 +219,10 @@ void Update() {
 		PlanInstall(now);
 	}
 	if (g_installAt != 0.0 && now >= g_installAt) {
+		// This only runs in the main menu. If something else was opened meanwhile, leave it to the button.
+		const bool missed = now > g_installAt + 1.0;
 		g_installAt = 0.0;
-		if (g_state == SteamUpdateState::Ready && g_Steam.GetStatus().role == SteamSessionRole::None) {
+		if (!missed && g_state == SteamUpdateState::Ready && g_Steam.GetStatus().role == SteamSessionRole::None) {
 			AutoTries(true);
 			Install();
 		}
@@ -240,7 +253,7 @@ void Dismiss() {
 }
 
 void Install() {
-	if (g_state != SteamUpdateState::Ready) {
+	if (g_state != SteamUpdateState::Ready || Installing()) {
 		return;
 	}
 	// The installer replaces PPSSPPSteam.exe too, so it runs from a copy.

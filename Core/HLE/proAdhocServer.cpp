@@ -1923,6 +1923,14 @@ int server_loop(int server)
 						WARN_LOG(Log::sceNet, "AdhocServer: Replacing IP %s with %s", inet_ntoa(addr.sin_addr), inet_ntoa(*(in_addr*)&pip));
 					}
 					*/
+					if (sip == 0x0100007f && g_Config.HasAdhocOverride()) {
+						// Everyone who comes through the Steam tunnel looks like 127.0.0.1. Players are told who
+						// left by IP only, so without one of their own, the wrong one would be removed. Their
+						// data goes through the relay, by MAC, so nothing connects to this address.
+						static uint16_t counter = 0;
+						counter = counter == 0xFFFE ? 1 : counter + 1;
+						sip = htonl(0x7F010000 | counter);
+					}
 					login_user_stream(loginresult, sip);
 				}
 			} while(loginresult != -1);

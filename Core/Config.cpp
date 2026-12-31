@@ -2030,7 +2030,7 @@ void Config::Load(const char *iniFileName, const char *controllerIniFilename) {
 }
 
 bool Config::ShouldSaveSetting(const void *ptr) const {
-	return std::find(settingsNotToSave_.begin(), settingsNotToSave_.end(), ptr) == settingsNotToSave_.end();
+	return !IsInAdhocOverride(ptr) && std::find(settingsNotToSave_.begin(), settingsNotToSave_.end(), ptr) == settingsNotToSave_.end();
 }
 
 bool Config::ForceBoolSetting(std::string_view iniKey, bool value) {
@@ -2049,51 +2049,77 @@ bool Config::ForceBoolSetting(std::string_view iniKey, bool value) {
 	return found;
 }
 
-void Config::SetAdhocOverride(bool runBuiltInServer, const std::string &serverAddress) {
-	if (!adhocOverride_.active) {
-		adhocOverride_.savedWlan = bEnableWlan;
-		adhocOverride_.savedBuiltInServer = bEnableAdhocServer;
-		adhocOverride_.savedRelayMode = iAdhocServerRelayMode;
-		adhocOverride_.savedServer = sProAdhocServer;
-		adhocOverride_.savedLagSync = bForceLagSync;
-		adhocOverride_.savedAutoFrameSkip = bAutoFrameSkip;
-		DoNotSaveSetting(&bForceLagSync);
-		DoNotSaveSetting(&bAutoFrameSkip);
-		DoNotSaveSetting(&bEnableWlan);
-		DoNotSaveSetting(&bEnableAdhocServer);
-		DoNotSaveSetting(&iAdhocServerRelayMode);
-		DoNotSaveSetting(&sProAdhocServer);
-	}
+void Config::SetAdhocOverride(bool runBuiltInServer, const std::string &serverAddress, const std::string &nickname) {
+	ClearAdhocOverride();
 	adhocOverride_.active = true;
 	adhocOverride_.runBuiltInServer = runBuiltInServer;
 	adhocOverride_.server = serverAddress;
+	adhocOverride_.nickname = nickname;
 	ApplyAdhocOverride();
 }
 
 void Config::ClearAdhocOverride() {
-	if (!adhocOverride_.active) {
-		return;
+	if (adhocOverride_.active) {
+		RevertAdhocOverride();
+		adhocOverride_.active = false;
 	}
-	adhocOverride_.active = false;
-	bEnableWlan = adhocOverride_.savedWlan;
-	bEnableAdhocServer = adhocOverride_.savedBuiltInServer;
-	iAdhocServerRelayMode = adhocOverride_.savedRelayMode;
-	sProAdhocServer = adhocOverride_.savedServer;
-	bForceLagSync = adhocOverride_.savedLagSync;
-	bAutoFrameSkip = adhocOverride_.savedAutoFrameSkip;
 }
 
 void Config::ApplyAdhocOverride() {
+	adhocOverride_.savedWlan = bEnableWlan;
+	adhocOverride_.savedBuiltInServer = bEnableAdhocServer;
+	adhocOverride_.savedRelayMode = iAdhocServerRelayMode;
+	adhocOverride_.savedServer = sProAdhocServer;
+	adhocOverride_.savedLagSync = bForceLagSync;
+	adhocOverride_.savedAutoFrameSkip = bAutoFrameSkip;
+	adhocOverride_.savedUseUdp = bAdhocUseUdp;
+	adhocOverride_.savedPortOffset = iPortOffset;
+
 	bEnableWlan = true;
 	bEnableAdhocServer = adhocOverride_.runBuiltInServer;
 	// Everything goes through the aemu_postoffice relay: it's TCP, so it fits through the tunnel, and
 	// the players all look like they're on 127.0.0.1 to the host, which the relay doesn't mind.
 	iAdhocServerRelayMode = (int)AdhocServerRelayMode::AlwaysOn;
 	sProAdhocServer = adhocOverride_.server;
+	// The tunnel doesn't listen on UDP.
+	bAdhocUseUdp = false;
+	// The relay adds each player's own offset to the ports, so it has to be the same for everyone.
+	iPortOffset = 10000;
 	// Without lag sync, what a game sends and receives waits for the end of a frame run in a burst.
 	// Automatic frame skipping would turn it off.
 	bForceLagSync = true;
 	bAutoFrameSkip = false;
+	adhocOverride_.nicknameApplied = sNickName == "PPSSPP" && !adhocOverride_.nickname.empty();
+	if (adhocOverride_.nicknameApplied) {
+		sNickName = adhocOverride_.nickname;
+	}
+}
+
+void Config::RevertAdhocOverride() {
+	bEnableWlan = adhocOverride_.savedWlan;
+	bEnableAdhocServer = adhocOverride_.savedBuiltInServer;
+	iAdhocServerRelayMode = adhocOverride_.savedRelayMode;
+	sProAdhocServer = adhocOverride_.savedServer;
+	bForceLagSync = adhocOverride_.savedLagSync;
+	bAutoFrameSkip = adhocOverride_.savedAutoFrameSkip;
+	bAdhocUseUdp = adhocOverride_.savedUseUdp;
+	iPortOffset = adhocOverride_.savedPortOffset;
+	// Unless the user has changed it since.
+	if (adhocOverride_.nicknameApplied && sNickName == adhocOverride_.nickname) {
+		sNickName = "PPSSPP";
+	}
+	adhocOverride_.nicknameApplied = false;
+}
+
+bool Config::IsInAdhocOverride(const void *ptr) const {
+	if (!adhocOverride_.active) {
+		return false;
+	}
+	if (ptr == &sNickName) {
+		return adhocOverride_.nicknameApplied && sNickName == adhocOverride_.nickname;
+	}
+	return ptr == &bEnableWlan || ptr == &bEnableAdhocServer || ptr == &iAdhocServerRelayMode || ptr == &sProAdhocServer ||
+		ptr == &bForceLagSync || ptr == &bAutoFrameSkip || ptr == &bAdhocUseUdp || ptr == &iPortOffset;
 }
 
 void Config::ForceDefaultTouchLayout() {
@@ -2606,7 +2632,7 @@ bool Config::SaveGameConfig(const std::string &gameId, std::string_view titleFor
 		Section *section = iniFile.GetOrCreateSection(meta.section);
 		ConfigBlock *configBlock = meta.configBlock;
 		for (size_t j = 0; j < meta.settingsCount; j++) {
-			if (meta.settings[j].PerGame()) {
+			if (meta.settings[j].PerGame() && ShouldSaveSetting(meta.settings[j].GetVoidPtr(configBlock))) {
 				meta.settings[j].WriteToIniSection(configBlock, section);
 			}
 		}
@@ -2652,6 +2678,12 @@ bool Config::LoadGameConfig(const std::string &gameId) {
 
 	IniFile iniFile;
 	iniFile.Load(iniFileNameFull);
+
+	// Settings that aren't in the file stay as they are, which should be without the override.
+	// PostLoadCleanup() applies it again.
+	if (adhocOverride_.active) {
+		RevertAdhocOverride();
+	}
 
 	auto postShaderSetting = iniFile.GetOrCreateSection("PostShaderSetting")->ToMap();
 	mPostShaderSetting.clear();

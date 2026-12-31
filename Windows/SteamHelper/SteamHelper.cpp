@@ -22,7 +22,8 @@
 //        leave | game <discId or -> <title> | version <PPSSPP build number>
 //   out: ready | fail | log <text> | msg <info|success|warning|error> <key> [<extra>]
 //        override <host|client|clear> | status <role> <members> <hostName>
-//        friends <count>, then that many: friend <steamId> <lobbyId> <name>\t<game title>
+//        name <our Steam name>
+//        friends <count>, then that many: friend <steamId> <lobbyId> <1 if surely hosting> <name>\t<game title>
 //        online <count>, then that many: on <steamId> <name>
 //        peers <count>, then that many: peer <up> <ping> <loss %> <build or 0> <discId or -> <name>\t<game title>
 //
@@ -97,6 +98,13 @@ const size_t MAX_REPEATED = 2;
 const size_t MAX_DATAGRAM_MESSAGE = 1100;
 // How long datagrams wait for a missing one before them.
 const ULONGLONG REORDER_WAIT_MS = 40;
+// How far ahead of the one that's next a datagram may be. The reliable copies fill in longer gaps.
+const uint32_t MAX_SEQ_GAP = 1024;
+// Steam holds back what's over this many bytes a second, which would delay a race with several players.
+// Its default is a quarter of this.
+const int SEND_RATE = 1024 * 1024;
+// How long to wait for a connected host to say which protocol it has. The first version doesn't.
+const ULONGLONG PROTOCOL_WAIT_MS = 3000;
 const uint16_t TEST_STEAM_PORT = 27420;
 const uint16_t TEST_PORT_OFFSET = 1000;
 // Why a connection was closed, for the other side.
@@ -200,9 +208,12 @@ struct Pipe {
 	std::deque<std::string> sent;  // The last few datagrams, for repeating.
 	bool started = false;          // The init packet has come, datagrams can follow.
 	uint32_t nextSeq = 1;
-	std::map<uint32_t, std::string> held;  // Came before the ones they follow.
-	std::set<uint32_t> skipped;            // Given up on, but still welcome.
-	ULONGLONG heldUntil = 0;
+	struct Held {
+		std::string data;
+		ULONGLONG arrived;
+	};
+	std::map<uint32_t, Held> held;  // Came before the ones they follow.
+	std::set<uint32_t> skipped;     // Given up on, but still welcome.
 	int received = 0, repaired = 0, late = 0;
 	ULONGLONG lastRelease = 0;
 	int longestGap = 0;  // Since the last statistics.
@@ -216,6 +227,8 @@ struct Peer {
 	int ping = -1;
 	int loss = -1;
 	int protocol = 1;
+	bool protocolKnown = false;
+	ULONGLONG upSince = 0;
 	int build = 0;  // Of its PPSSPP, 0 if it doesn't say.
 	bool relayed = false;
 	std::string gameId = "-";
@@ -302,6 +315,7 @@ private:
 	ULONGLONG lastPing_ = 0;
 	ULONGLONG lastStatistics_ = 0;
 	ULONGLONG lastFriends_ = 0;
+	ULONGLONG lastStatusSent_ = 0;
 	std::string lastFriendsText_;
 	std::string lastOnlineText_;
 	std::string lastPeersText_;
@@ -323,6 +337,8 @@ Session::Session() {
 		if (GetEnvironmentVariableA("PPSSPP_STEAM_TEST_PROTOCOL", value, sizeof(value)) > 0)
 			protocol_ = atoi(value);
 	}
+	SteamNetworkingUtils()->SetGlobalConfigValueInt32(k_ESteamNetworkingConfig_SendRateMin, SEND_RATE);
+	SteamNetworkingUtils()->SetGlobalConfigValueInt32(k_ESteamNetworkingConfig_SendRateMax, SEND_RATE);
 	// Called on other threads too, which is fine for Out().
 	SteamNetworkingUtils()->SetDebugOutputFunction(k_ESteamNetworkingSocketsDebugOutputType_Warning, [](ESteamNetworkingSocketsDebugOutputType, const char *text) {
 		Log(text);
@@ -402,6 +418,7 @@ void Session::OnLobbyCreated(LobbyCreated_t *result, bool ioFailure) {
 		return;
 	}
 	role_ = ROLE_HOST;
+	lastFriends_ = 0;  // Lists the friends to invite right away.
 	UpdatePresence();
 	Out("override host");
 	Out("msg success SteamHosting");
@@ -584,6 +601,7 @@ void Session::OnControlStatus(SteamNetConnectionStatusChangedCallback_t *info) {
 	switch (info->m_info.m_eState) {
 	case k_ESteamNetworkingConnectionState_Connected:
 		peer->up = true;
+		peer->upSince = GetTickCount64();
 		{
 			std::string hello = "protocol " + std::to_string(protocol_);
 			net->SendMessageToConnection(peer->conn, hello.data(), (uint32)hello.size(), k_nSteamNetworkingSend_ReliableNoNagle, nullptr);
@@ -613,9 +631,13 @@ void Session::OnControlStatus(SteamNetConnectionStatusChangedCallback_t *info) {
 			Leave("SteamNotAllowed");
 			break;
 		}
-		CSteamID id = peer->id;
-		*peer = Peer();
-		peer->id = id;
+		// The game reconnects before this does, and needs to know the protocol for that.
+		Peer again;
+		again.id = peer->id;
+		again.protocol = peer->protocol;
+		again.protocolKnown = peer->protocolKnown;
+		again.build = peer->build;
+		*peer = again;
 		nextControlConnect_ = GetTickCount64() + 3000;
 		HostUnreachable();
 		break;
@@ -642,8 +664,10 @@ void Session::PumpPeers() {
 		for (int i = 0; i < count; i++) {
 			std::string text((const char *)msgs[i]->m_pData, std::min<size_t>(msgs[i]->m_cbSize, 256));
 			msgs[i]->Release();
-			if (text.compare(0, 9, "protocol ") == 0)
+			if (text.compare(0, 9, "protocol ") == 0) {
 				peer.protocol = atoi(text.c_str() + 9);
+				peer.protocolKnown = true;
+			}
 			if (text.compare(0, 8, "version ") == 0)
 				peer.build = std::max(0, atoi(text.c_str() + 8));
 			if (text.compare(0, 5, "game ") != 0)
@@ -664,11 +688,14 @@ void Session::PumpPeers() {
 			peer.loss = quality < 0.0f ? -1 : (int)((1.0f - quality) * 100.0f + 0.5f);
 		}
 	}
-	SendPeers();
 }
 
 void Session::OnLobbyChatUpdate(LobbyChatUpdate_t *update) {
 	if (role_ != ROLE_CLIENT || update->m_ulSteamIDLobby != lobby_.ConvertToUint64())
+		return;
+	// The host's Steam can lose the lobby for a moment while the game goes on. One that really leaves
+	// says so on the control connection.
+	if (!peers_.empty() && peers_[0].up)
 		return;
 	const uint32 gone = k_EChatMemberStateChangeLeft | k_EChatMemberStateChangeDisconnected | k_EChatMemberStateChangeKicked | k_EChatMemberStateChangeBanned;
 	if (CSteamID(update->m_ulSteamIDUserChanged) == hostId_ && (update->m_rgfChatMemberStateChange & gone))
@@ -862,6 +889,10 @@ void Session::ClosePipe(Pipe &pipe, bool linger) {
 void Session::AcceptLocal() {
 	for (int i = 0; i < NUM_TUNNEL_PORTS; i++) {
 		if (localListen_[i] == INVALID_SOCKET)
+			continue;
+		// The relay connection lasts for the whole game, so find out first how it should be made.
+		const Peer &host = peers_[0];
+		if (i == RELAY_INDEX && protocol_ >= 2 && !host.protocolKnown && (!host.up || GetTickCount64() - host.upSince < PROTOCOL_WAIT_MS))
 			continue;
 		while (true) {
 			SOCKET s = accept(localListen_[i], nullptr, nullptr);
@@ -1076,7 +1107,7 @@ void Session::ReceiveDatagram(Pipe &pipe, uint32_t seq, std::string data, bool r
 		}
 		return;
 	}
-	if (seq - pipe.nextSeq > 10000 || !pipe.held.emplace(seq, std::move(data)).second)
+	if (seq - pipe.nextSeq > MAX_SEQ_GAP || !pipe.held.emplace(seq, Pipe::Held{ std::move(data), GetTickCount64() }).second)
 		return;
 	pipe.received++;
 	if (repeat)
@@ -1090,16 +1121,15 @@ void Session::ReleaseHeld(Pipe &pipe) {
 	while (!pipe.held.empty()) {
 		auto first = pipe.held.begin();
 		if (first->first != pipe.nextSeq) {
-			ULONGLONG now = GetTickCount64();
-			if (pipe.heldUntil == 0)
-				pipe.heldUntil = now + REORDER_WAIT_MS;
-			if (now < pipe.heldUntil)
+			if (GetTickCount64() - first->second.arrived < REORDER_WAIT_MS)
 				return;
 			for (uint32_t seq = pipe.nextSeq; seq < first->first; seq++)
 				pipe.skipped.insert(seq);
+			if (pipe.nextSeq > MAX_SEQ_GAP)
+				pipe.skipped.erase(pipe.skipped.begin(), pipe.skipped.lower_bound(pipe.nextSeq - MAX_SEQ_GAP));
 		}
-		pipe.heldUntil = 0;
-		pipe.toTcp.insert(pipe.toTcp.end(), first->second.begin(), first->second.end());
+		const std::string &data = first->second.data;
+		pipe.toTcp.insert(pipe.toTcp.end(), data.begin(), data.end());
 		ULONGLONG released = GetTickCount64();
 		if (pipe.lastRelease != 0)
 			pipe.longestGap = std::max(pipe.longestGap, (int)(released - pipe.lastRelease));
@@ -1164,7 +1194,7 @@ void Session::SendFriends() {
 		else if (role != "host")
 			continue;
 		unsigned long long lobby = game.m_steamIDLobby.IsValid() ? game.m_steamIDLobby.ConvertToUint64() : 0;
-		all += "\nfriend " + std::to_string(id.ConvertToUint64()) + " " + std::to_string(lobby) + " " + Clean(SteamFriends()->GetFriendPersonaName(id)) + "\t" + Clean(SteamFriends()->GetFriendRichPresence(id, "ppsspp_title"));
+		all += "\nfriend " + std::to_string(id.ConvertToUint64()) + " " + std::to_string(lobby) + (role.empty() ? " 0 " : " 1 ") + Clean(SteamFriends()->GetFriendPersonaName(id)) + "\t" + Clean(SteamFriends()->GetFriendRichPresence(id, "ppsspp_title"));
 		listed++;
 	}
 	OutList("friends " + std::to_string(listed) + all, lastFriendsText_);
@@ -1234,12 +1264,17 @@ void Session::Pump() {
 	pipes_.erase(std::remove_if(pipes_.begin(), pipes_.end(), [](const std::unique_ptr<Pipe> &p) { return p->dead; }), pipes_.end());
 
 	ULONGLONG now = GetTickCount64();
-	if (now - lastFriends_ > 3000) {
+	// Going through the friends takes time from the game's data.
+	if (now - lastFriends_ > (pipes_.empty() ? 3000 : 10000)) {
 		lastFriends_ = now;
 		SendFriends();
 		SendOnline();
 	}
-	SendStatus();
+	if (now - lastStatusSent_ >= 50) {
+		lastStatusSent_ = now;
+		SendPeers();
+		SendStatus();
+	}
 	if (now - lastStatistics_ > 10000) {
 		lastStatistics_ = now;
 		if (!pipes_.empty())
@@ -1298,6 +1333,7 @@ int main(int argc, char **argv) {
 	}
 	Log(std::string("initialized as app ") + std::to_string(SteamUtils()->GetAppID()) + ", user " + SteamFriends()->GetPersonaName());
 	Out("ready");
+	Out(std::string("name ") + Clean(SteamFriends()->GetPersonaName()));
 
 	std::thread reader(ReadInput);
 	reader.detach();

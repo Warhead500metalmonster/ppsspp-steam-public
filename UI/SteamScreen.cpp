@@ -14,19 +14,81 @@
 
 #include "Common/Data/Text/I18n.h"
 #include "Common/StringUtils.h"
+#include "Common/System/System.h"
+#include "Common/UI/Root.h"
 #include "Common/UI/ScrollView.h"
+#include "Core/System.h"
+#include "Core/Util/RecentFiles.h"
+#include "UI/GameInfoCache.h"
 #include "UI/PauseScreen.h"
 #include "UI/SteamScreen.h"
 
+// Looks for the game the host has open among those played here. Their info loads in the background, so
+// this may take a few calls.
+void SteamPanel::FindHostGame(const SteamStatus &status) {
+	std::string id, title;
+	if (status.role == SteamSessionRole::Client && !status.peers.empty() && status.peers[0].connected && !PSP_IsInited()) {
+		id = status.peers[0].gameId;
+		title = status.peers[0].gameTitle;
+	}
+	if (id != hostGameId_) {
+		hostGameId_ = id;
+		hostGamePath_.clear();
+		hostGameSearched_ = false;
+	}
+	hostGameTitle_ = title.empty() ? id : title;
+	if (id.empty() || hostGameSearched_) {
+		return;
+	}
+	bool allReady = true;
+	for (const std::string &file : g_recentFiles.GetRecentFiles()) {
+		const Path path(file);
+		std::shared_ptr<GameInfo> info = g_gameInfoCache->GetInfo(nullptr, path, GameInfoFlags::PARAM_SFO);
+		if (!info->Ready(GameInfoFlags::PARAM_SFO)) {
+			allReady = false;
+			continue;
+		}
+		std::lock_guard<std::mutex> guard(info->lock);
+		if (info->id == id) {
+			hostGamePath_ = path;
+			hostGameSearched_ = true;
+			return;
+		}
+	}
+	hostGameSearched_ = allReady;
+}
+
 void SteamPanel::Refresh() {
 	SteamStatus status = g_Steam.GetStatus();
+	FindHostGame(status);
 	std::string key = std::to_string((int)status.role) + (inviting_ ? "i" : "") + (status.needsRestart ? "r" : "");
-	for (const auto &f : status.joinable) {
+	key += "|" + hostGamePath_.ToString();
+	if (inviting_ && status.online.empty()) {
+		key += "e";
+	}
+	// Only listed then. A rebuild for nothing would move the others around.
+	const std::vector<SteamFriend> joinable = status.role == SteamSessionRole::None ? status.joinable : std::vector<SteamFriend>();
+	for (const auto &f : joinable) {
 		key += "|" + std::to_string(f.steamId) + "," + std::to_string(f.lobbyId) + "," + f.name + "," + f.gameTitle;
 	}
 	if (key != key_ || !text_) {
 		key_ = key;
+		std::string focused;
+		for (const auto &[id, view] : choices_) {
+			if (view->HasFocus()) {
+				focused = id;
+			}
+		}
 		Rebuild(status);
+		if (!focused.empty() && !choices_.empty()) {
+			UI::View *next = choices_[0].second;
+			for (const auto &[id, view] : choices_) {
+				if (id == focused) {
+					next = view;
+				}
+			}
+			UI::SetFocusedView(next, UI::FocusFlags::CAUSE_RESTORE);
+		}
 	}
 	std::string text = Describe(status);
 	if (text != text_->GetText()) {
@@ -80,17 +142,25 @@ std::string SteamPanel::Describe(const SteamStatus &status) {
 	return text;
 }
 
+void SteamPanel::AddChoice(const std::string &id, UI::Choice *choice, std::function<void()> onClick) {
+	Add(choice)->OnClick.Add([onClick](UI::EventParams &) {
+		onClick();
+	});
+	choices_.emplace_back(id, choice);
+}
+
 void SteamPanel::Rebuild(const SteamStatus &status) {
 	using namespace UI;
 	auto n = GetI18NCategory(I18NCat::NETWORKING);
 	Clear();
+	choices_.clear();
 	text_ = Add(new TextView("", new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
 	text_->SetSmall(true);
 	text_->SetWordWrap();
 
 	if (status.role == SteamSessionRole::None) {
 		inviting_ = false;
-		Add(new Choice(n->T("SteamHost", "Host a Steam game")))->OnClick.Add([](EventParams &) {
+		AddChoice("host", new Choice(n->T("SteamHost", "Host a Steam game")), []() {
 			g_Steam.HostSession();
 		});
 		for (const auto &f : status.joinable) {
@@ -99,19 +169,26 @@ void SteamPanel::Rebuild(const SteamStatus &status) {
 			if (!f.gameTitle.empty()) {
 				label += " (" + f.gameTitle + ")";
 			}
-			Add(new Choice(label))->OnClick.Add([friendId, lobby](EventParams &) {
+			AddChoice(std::to_string(friendId), new Choice(label), [friendId, lobby]() {
 				g_Steam.JoinFriend(friendId, lobby);
 			});
 		}
 		return;
 	}
 	if (status.needsRestart && restartGame_) {
-		Add(new Choice(n->T("SteamRestartButton", "Restart the game to use this session"), ImageID("I_WARNING")))->OnClick.Add([this](EventParams &) {
+		AddChoice("restart", new Choice(n->T("SteamRestartButton", "Restart the game to use this session"), ImageID("I_WARNING")), [this]() {
 			restartGame_();
 		});
 	}
+	if (!hostGamePath_.empty()) {
+		const std::string path = hostGamePath_.ToString();
+		AddChoice("open", new Choice(ApplySafeSubstitutions(n->T("SteamOpenHostGame", "Open the host's game: %1"), hostGameTitle_), ImageID("I_PLAY")), [path]() {
+			// The main screen launches it, and closes what's on top of it.
+			System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, path);
+		});
+	}
 	if (status.role == SteamSessionRole::Host) {
-		Add(new Choice(n->T("SteamInvite", "Invite Steam friends")))->OnClick.Add([this](EventParams &) {
+		AddChoice("invite", new Choice(n->T("SteamInvite", "Invite Steam friends")), [this]() {
 			inviting_ = !inviting_;
 		});
 		// The list as it was when opened, so that it doesn't move while choosing.
@@ -120,13 +197,13 @@ void SteamPanel::Rebuild(const SteamStatus &status) {
 		} else if (inviting_) {
 			for (const auto &f : status.online) {
 				uint64_t friendId = f.steamId;
-				Add(new Choice(ApplySafeSubstitutions(n->T("SteamInviteFriend", "Invite: %1"), f.name)))->OnClick.Add([friendId](EventParams &) {
+				AddChoice(std::to_string(friendId), new Choice(ApplySafeSubstitutions(n->T("SteamInviteFriend", "Invite: %1"), f.name)), [friendId]() {
 					g_Steam.InviteFriend(friendId);
 				});
 			}
 		}
 	}
-	Add(new Choice(n->T("SteamLeave", "Leave the Steam session")))->OnClick.Add([](EventParams &) {
+	AddChoice("leave", new Choice(n->T("SteamLeave", "Leave the Steam session")), []() {
 		g_Steam.LeaveSession();
 	});
 }

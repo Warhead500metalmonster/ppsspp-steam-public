@@ -15,8 +15,12 @@
 #pragma once
 
 #include <functional>
+#include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include "Common/File/Path.h"
 #include "Common/UI/PopupScreens.h"
 #include "Common/UI/View.h"
 #include "Common/UI/ViewGroup.h"
@@ -42,9 +46,18 @@ private:
 	void Refresh();
 	static std::string Describe(const SteamStatus &status);
 	void Rebuild(const SteamStatus &status);
+	void AddChoice(const std::string &id, UI::Choice *choice, std::function<void()> onClick);
+	void FindHostGame(const SteamStatus &status);
 	std::function<void()> restartGame_;
 	UI::TextView *text_ = nullptr;
+	// The buttons, by what they do, for keeping the focus over a rebuild.
+	std::vector<std::pair<std::string, UI::View *>> choices_;
 	bool inviting_ = false;
+	// The host's game, if we've played it here too, for a button to open it.
+	std::string hostGameId_;
+	std::string hostGameTitle_;
+	Path hostGamePath_;
+	bool hostGameSearched_ = false;
 	std::string key_;
 };
 
